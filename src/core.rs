@@ -1129,6 +1129,10 @@ mod tests {
     use crate::protocol::exit_code;
     use crate::store::InMemoryStore;
 
+    /// Test double whose event operations all fail with `StoreError::Calendar`, to pin
+    /// the `calendar_error` mapping that the real stores cannot produce on demand. It
+    /// is not a copy of `EventKitStore`: `core::handle` with the real `EventKitStore`
+    /// is exercised on macOS by the seam-2 suites (`tests/seam2_*.rs`, `eventkit` cases).
     struct FailingStore;
 
     impl CalendarStore for FailingStore {
