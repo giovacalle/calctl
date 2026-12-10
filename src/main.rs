@@ -1,13 +1,19 @@
 mod client;
+mod core;
+mod daemon;
 mod protocol;
+mod store;
 
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand, error::ErrorKind};
 use serde_json::{Value, json};
 
 use crate::protocol::{ErrorBody, ErrorEnvelope, exit_code};
+use crate::store::InMemoryStore;
 
 #[derive(Parser)]
 #[command(name = "calctl", version, about = "Apple Calendar CLI and daemon")]
@@ -24,6 +30,21 @@ enum Command {
     Version,
     /// List calendars
     Calendars,
+    /// Manage the local daemon
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum DaemonCommand {
+    /// Serve the protocol on local Unix sockets
+    Serve {
+        /// Directory where read.sock and write.sock are created
+        #[arg(long, env = "CALCTL_SOCKET")]
+        socket_dir: PathBuf,
+    },
 }
 
 fn print_json(value: &Value) {
@@ -41,9 +62,9 @@ fn print_error(error: ErrorBody) -> ExitCode {
     ExitCode::from(code)
 }
 
-fn run(command: Command) -> Result<Value, ErrorBody> {
+fn run(command: Command) -> Result<Option<Value>, ErrorBody> {
     match command {
-        Command::Ping => client::send_read("ping", json!({})),
+        Command::Ping => client::send_read("ping", json!({})).map(Some),
         Command::Version => {
             let ping = client::send_read("ping", json!({}))?;
             let daemon = ping.get("daemon").and_then(Value::as_str).ok_or_else(|| {
@@ -61,13 +82,20 @@ fn run(command: Command) -> Result<Value, ErrorBody> {
                         "invalid ping response: missing `protocol` version",
                     )
                 })?;
-            Ok(json!({
+            Ok(Some(json!({
                 "client": env!("CARGO_PKG_VERSION"),
                 "daemon": daemon,
                 "protocol": proto,
-            }))
+            })))
         }
-        Command::Calendars => client::send_read("calendars", json!({})),
+        Command::Calendars => client::send_read("calendars", json!({})).map(Some),
+        Command::Daemon {
+            command: DaemonCommand::Serve { socket_dir },
+        } => {
+            let store = Arc::new(InMemoryStore::seeded());
+            daemon::serve(&socket_dir, store)?;
+            Ok(None)
+        }
     }
 }
 
@@ -86,10 +114,11 @@ fn main() -> ExitCode {
     };
 
     match run(cli.command) {
-        Ok(value) => {
+        Ok(Some(value)) => {
             print_json(&value);
             ExitCode::SUCCESS
         }
+        Ok(None) => ExitCode::SUCCESS,
         Err(error) => print_error(error),
     }
 }

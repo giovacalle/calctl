@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+pub const MAX_REQUEST_BYTES: usize = 1_048_576;
 
 #[derive(Debug, Serialize)]
 pub struct Request {
@@ -9,6 +10,39 @@ pub struct Request {
     pub id: String,
     pub op: String,
     pub params: Value,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Response {
+    pub v: u32,
+    pub id: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorBody>,
+}
+
+impl Response {
+    pub fn ok(id: impl Into<String>, result: Value) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            id: id.into(),
+            ok: true,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn err(id: impl Into<String>, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            id: id.into(),
+            ok: false,
+            result: None,
+            error: Some(ErrorBody::new(code, message)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
