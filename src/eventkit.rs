@@ -668,8 +668,10 @@ impl EkSchedule {
 
 fn read_ek_schedule(ev: &EKEvent, display_tz: &TimeZone) -> Result<EkSchedule, StoreError> {
     let all_day = unsafe { ev.isAllDay() };
-    let raw_start = nsdate_to_timestamp(&unsafe { ev.startDate() })?;
-    let raw_end = nsdate_to_timestamp(&unsafe { ev.endDate() })?;
+    let start_ns = unsafe { ev.startDate() };
+    let end_ns = unsafe { ev.endDate() };
+    let raw_start = nsdate_to_timestamp(&start_ns)?;
+    let raw_end = nsdate_to_timestamp(&end_ns)?;
     if all_day {
         let (norm_start, norm_end) = normalize_all_day_bounds(raw_start, raw_end, display_tz)?;
         let start_date = display_tz.to_datetime(norm_start).date();
@@ -1575,7 +1577,7 @@ impl CalendarStore for EventKitStore {
                             let fresh = unsafe { EKEventStore::new() };
                             let ns_new_id = NSString::from_str(&new_series_id);
                             if let Some(new_master) =
-                                (unsafe { fresh.eventWithIdentifier(&ns_new_id) })
+                                unsafe { fresh.eventWithIdentifier(&ns_new_id) }
                             {
                                 let actual_str = read_ek_rrule(&new_master, display_tz)
                                     .map(|r| r.to_rrule_string());
