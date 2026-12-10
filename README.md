@@ -60,7 +60,7 @@ When a host is configured, `calctl` forwards commands over SSH with every argume
 - the `daemon` subcommand;
 - help for a subcommand: `calctl <command> --help`, `calctl <command> -h` and `calctl help [<command>]` print the local binary's help and exit `0`, even when the host is unreachable.
 
-Help is local only when `calctl` itself would print it. Help text inside a value (`--title 'see --help'`), a `--help` after `--`, and a `-h`/`--help` that is read as an option's value (`--duration --help`) or leaves an option without its value (`--title --help`, a `usage` error) are forwarded like any other command. If SSH cannot reach the host (exit 255 or spawn failure), `calctl` prints a JSON `host_unreachable` error on stderr and exits with code `20`.
+A `-h` or `--help` argument before `--` never reaches SSH unless the command parses with it as an option's value: `--duration --help` is a duration value and is forwarded, while `--title --help` leaves `--title` without a value and reports the `usage` error locally (exit `2`), as does `-h` after an invalid value (`--limit x -h`). Help text inside a value (`--title 'see --help'`) and a `--help` after `--` are forwarded like any other command. If SSH cannot reach the host (exit 255 or spawn failure), `calctl` prints a JSON `host_unreachable` error on stderr and exits with code `20`.
 
 ## Agent skill
 
