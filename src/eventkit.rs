@@ -17,6 +17,7 @@ use objc2_foundation::{
     NSArray, NSDate, NSError, NSInteger, NSNumber, NSString, NSTimeZone, NSURL,
 };
 
+use crate::core::TEST_CALENDAR_PREFIX;
 use crate::dates::date_midnight_in_tz;
 use crate::protocol::ErrorBody;
 use crate::rrule::{Freq, RRule, Until};
@@ -26,7 +27,6 @@ use crate::store::{
 };
 
 const PERMISSION_DENIED_MSG: &str = "Calendar full access is not granted. Run `calctl daemon install` and click Allow on the Mac's screen, or enable calctl in System Settings > Privacy & Security > Calendars.";
-const TEST_CALENDAR_PREFIX: &str = "calctl-test-";
 const MAX_PREDICATE_WINDOW_SECS: i64 = 365 * 86_400;
 
 pub struct EventKitStore;
@@ -304,83 +304,384 @@ fn rrule_to_ek_rule(
     Ok(rule)
 }
 
+fn weekday_code(wd: Weekday) -> &'static str {
+    match wd {
+        Weekday::Monday => "MO",
+        Weekday::Tuesday => "TU",
+        Weekday::Wednesday => "WE",
+        Weekday::Thursday => "TH",
+        Weekday::Friday => "FR",
+        Weekday::Saturday => "SA",
+        Weekday::Sunday => "SU",
+    }
+}
+
+/// Maps `EKRecurrenceRule::firstDayOfTheWeek` (`1=SU..7=SA`, `0=unset`) to an
+/// RFC 5545 `WKST` token when it differs from the default (`0` unset or `2` Monday).
+fn non_default_wkst_code(first_day: NSInteger) -> Option<&'static str> {
+    match first_day {
+        0 | 2 => None,
+        1 => Some("SU"),
+        3 => Some("TU"),
+        4 => Some("WE"),
+        5 => Some("TH"),
+        6 => Some("FR"),
+        7 => Some("SA"),
+        _ => None,
+    }
+}
+
+fn has_non_default_wkst(rule: &EKRecurrenceRule) -> bool {
+    let first_day = unsafe { rule.firstDayOfTheWeek() };
+    first_day != 0 && first_day != 2
+}
+
+fn extract_ek_int_list(
+    arr: Option<Retained<NSArray<NSNumber>>>,
+    min: NSInteger,
+    max: NSInteger,
+    allow_zero: bool,
+) -> Option<Vec<NSInteger>> {
+    let arr = arr?;
+    let mut out = Vec::new();
+    for num in arr.to_vec() {
+        let val = num.integerValue();
+        if (allow_zero || val != 0) && (min..=max).contains(&val) && !out.contains(&val) {
+            out.push(val);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn format_int_list(vals: &[NSInteger]) -> String {
+    vals.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 fn ek_rule_to_rrule_string(
     rule: &EKRecurrenceRule,
     all_day: bool,
     display_tz: &TimeZone,
 ) -> Option<String> {
-    let freq = match unsafe { rule.frequency() } {
-        EKRecurrenceFrequency::Daily => Freq::Daily,
-        EKRecurrenceFrequency::Weekly => Freq::Weekly,
-        EKRecurrenceFrequency::Monthly => Freq::Monthly,
-        EKRecurrenceFrequency::Yearly => Freq::Yearly,
+    let freq_str = match unsafe { rule.frequency() } {
+        EKRecurrenceFrequency::Daily => "DAILY",
+        EKRecurrenceFrequency::Weekly => "WEEKLY",
+        EKRecurrenceFrequency::Monthly => "MONTHLY",
+        EKRecurrenceFrequency::Yearly => "YEARLY",
         _ => return None,
     };
 
+    let mut parts = vec![format!("FREQ={freq_str}")];
+
     let interval = u32::try_from(unsafe { rule.interval() }.max(1)).unwrap_or(1);
+    if interval > 1 {
+        parts.push(format!("INTERVAL={interval}"));
+    }
 
-    let by_day = unsafe { rule.daysOfTheWeek() }.and_then(|arr| {
-        let mut days = Vec::new();
+    if let Some(arr) = unsafe { rule.daysOfTheWeek() } {
+        let mut items: Vec<(NSInteger, Weekday)> = Vec::new();
         for item in arr.to_vec() {
-            if let Some(wd) = ek_to_weekday(unsafe { item.dayOfTheWeek() })
-                && !days.contains(&wd)
-            {
-                days.push(wd);
+            let wd = ek_to_weekday(unsafe { item.dayOfTheWeek() })?;
+            let week_num = unsafe { item.weekNumber() };
+            let entry = (week_num, wd);
+            if !items.contains(&entry) {
+                items.push(entry);
             }
         }
-        if days.is_empty() {
-            None
-        } else {
-            days.sort_by_key(|wd| wd.to_monday_zero_offset());
-            Some(days)
-        }
-    });
-
-    let by_monthday = unsafe { rule.daysOfTheMonth() }.and_then(|arr| {
-        let mut mdays = Vec::new();
-        for num in arr.to_vec() {
-            let val = num.integerValue();
-            if let Ok(d) = i8::try_from(val)
-                && d != 0
-                && (-31..=31).contains(&d)
-                && !mdays.contains(&d)
-            {
-                mdays.push(d);
+        if !items.is_empty() {
+            if items.iter().all(|(wn, _)| *wn == 0) {
+                items.sort_by_key(|(_, wd)| wd.to_monday_zero_offset());
             }
+            let toks: Vec<String> = items
+                .iter()
+                .map(|&(wn, wd)| {
+                    if wn == 0 {
+                        weekday_code(wd).to_string()
+                    } else {
+                        format!("{wn}{}", weekday_code(wd))
+                    }
+                })
+                .collect();
+            parts.push(format!("BYDAY={}", toks.join(",")));
         }
-        (!mdays.is_empty()).then_some(mdays)
-    });
+    }
 
-    let (count, until) = match unsafe { rule.recurrenceEnd() } {
-        Some(end) => {
-            let occ_count = unsafe { end.occurrenceCount() };
-            if occ_count > 0 {
-                (Some(occ_count), None)
-            } else if let Some(end_date) = unsafe { end.endDate() } {
-                let ts = nsdate_to_timestamp(&end_date).ok()?;
-                if all_day {
-                    (None, Some(Until::Date(display_tz.to_datetime(ts).date())))
-                } else {
-                    (None, Some(Until::Timestamp(ts)))
-                }
+    if let Some(mdays) = extract_ek_int_list(unsafe { rule.daysOfTheMonth() }, -31, 31, false) {
+        parts.push(format!("BYMONTHDAY={}", format_int_list(&mdays)));
+    }
+
+    if let Some(ydays) = extract_ek_int_list(unsafe { rule.daysOfTheYear() }, -366, 366, false) {
+        parts.push(format!("BYYEARDAY={}", format_int_list(&ydays)));
+    }
+
+    if let Some(weeks) = extract_ek_int_list(unsafe { rule.weeksOfTheYear() }, -53, 53, false) {
+        parts.push(format!("BYWEEKNO={}", format_int_list(&weeks)));
+    }
+
+    if let Some(months) = extract_ek_int_list(unsafe { rule.monthsOfTheYear() }, 1, 12, false) {
+        parts.push(format!("BYMONTH={}", format_int_list(&months)));
+    }
+
+    if let Some(setpos) = extract_ek_int_list(unsafe { rule.setPositions() }, -366, 366, false) {
+        parts.push(format!("BYSETPOS={}", format_int_list(&setpos)));
+    }
+
+    if let Some(end) = unsafe { rule.recurrenceEnd() } {
+        let occ_count = unsafe { end.occurrenceCount() };
+        if occ_count > 0 {
+            parts.push(format!("COUNT={occ_count}"));
+        } else if let Some(end_date) = unsafe { end.endDate() } {
+            let ts = nsdate_to_timestamp(&end_date).ok()?;
+            if all_day {
+                let d = display_tz.to_datetime(ts).date();
+                parts.push(format!(
+                    "UNTIL={:04}{:02}{:02}",
+                    d.year(),
+                    d.month(),
+                    d.day()
+                ));
             } else {
-                (None, None)
+                let dt = TimeZone::UTC.to_datetime(ts);
+                parts.push(format!(
+                    "UNTIL={:04}{:02}{:02}T{:02}{:02}{:02}Z",
+                    dt.year(),
+                    dt.month(),
+                    dt.day(),
+                    dt.hour(),
+                    dt.minute(),
+                    dt.second()
+                ));
             }
         }
-        None => (None, None),
+    }
+
+    if let Some(wkst) = non_default_wkst_code(unsafe { rule.firstDayOfTheWeek() }) {
+        parts.push(format!("WKST={wkst}"));
+    }
+
+    Some(parts.join(";"))
+}
+
+/// Converts an `EKRecurrenceRule` to a v1 `RRule` only when every populated
+/// EventKit component fits losslessly in the v1 subset.
+fn ek_rule_to_v1_rrule(
+    rule: &EKRecurrenceRule,
+    all_day: bool,
+    display_tz: &TimeZone,
+) -> Option<RRule> {
+    if has_non_default_wkst(rule) {
+        return None;
+    }
+    if unsafe { rule.daysOfTheWeek() }
+        .is_some_and(|arr| arr.to_vec().iter().any(|d| unsafe { d.weekNumber() } != 0))
+    {
+        return None;
+    }
+    if unsafe { rule.daysOfTheYear() }.is_some_and(|a| !a.is_empty())
+        || unsafe { rule.weeksOfTheYear() }.is_some_and(|a| !a.is_empty())
+        || unsafe { rule.monthsOfTheYear() }.is_some_and(|a| !a.is_empty())
+        || unsafe { rule.setPositions() }.is_some_and(|a| !a.is_empty())
+    {
+        return None;
+    }
+    let raw = ek_rule_to_rrule_string(rule, all_day, display_tz)?;
+    RRule::parse(&raw).ok()
+}
+
+/// Copies every component of an existing `EKRecurrenceRule`, applying only the
+/// requested `daysOfTheWeek` or `recurrenceEnd` overrides. Refuses rules with a
+/// non-default `WKST`, because EventKit's initializer cannot preserve `firstDayOfTheWeek`.
+fn clone_ek_rule_with(
+    orig: &EKRecurrenceRule,
+    days_override: Option<Option<&NSArray<EKRecurrenceDayOfWeek>>>,
+    end_override: Option<Option<&EKRecurrenceEnd>>,
+) -> Result<Retained<EKRecurrenceRule>, StoreError> {
+    if has_non_default_wkst(orig) {
+        return Err(StoreError::InvalidInput(
+            "cannot modify recurrence rule with non-default WKST; specify `--repeat` explicitly"
+                .to_string(),
+        ));
+    }
+
+    let freq = unsafe { orig.frequency() };
+    let interval = unsafe { orig.interval() };
+    let orig_days = unsafe { orig.daysOfTheWeek() };
+    let orig_month_days = unsafe { orig.daysOfTheMonth() };
+    let orig_months = unsafe { orig.monthsOfTheYear() };
+    let orig_weeks_of_year = unsafe { orig.weeksOfTheYear() };
+    let orig_days_of_year = unsafe { orig.daysOfTheYear() };
+    let orig_set_positions = unsafe { orig.setPositions() };
+    let orig_end = unsafe { orig.recurrenceEnd() };
+
+    let days_ref = match days_override {
+        Some(opt) => opt,
+        None => orig_days.as_deref(),
+    };
+    let end_ref = match end_override {
+        Some(opt) => opt,
+        None => orig_end.as_deref(),
     };
 
-    Some(
-        RRule {
+    let cloned = unsafe {
+        EKRecurrenceRule::initRecurrenceWithFrequency_interval_daysOfTheWeek_daysOfTheMonth_monthsOfTheYear_weeksOfTheYear_daysOfTheYear_setPositions_end(
+            EKRecurrenceRule::alloc(),
             freq,
             interval,
-            count,
-            until,
-            by_day,
-            by_monthday,
+            days_ref,
+            orig_month_days.as_deref(),
+            orig_months.as_deref(),
+            orig_weeks_of_year.as_deref(),
+            orig_days_of_year.as_deref(),
+            orig_set_positions.as_deref(),
+            end_ref,
+        )
+    };
+    Ok(cloned)
+}
+
+fn shifted_days_for_ek_rule(
+    orig: &EKRecurrenceRule,
+    wd_shift: Option<(Weekday, Weekday)>,
+) -> Result<Option<Retained<NSArray<EKRecurrenceDayOfWeek>>>, StoreError> {
+    let Some((old_wd, new_wd)) = wd_shift else {
+        return Ok(None);
+    };
+    let Some(orig_days) = (unsafe { orig.daysOfTheWeek() }) else {
+        return Ok(None);
+    };
+    let items = orig_days.to_vec();
+    if items.is_empty() {
+        return Ok(None);
+    }
+    if items.iter().any(|d| unsafe { d.weekNumber() } != 0) {
+        return Err(StoreError::InvalidInput(
+            "cannot automatically shift weekday on a recurrence rule with ordinal BYDAY; specify `--repeat` explicitly"
+                .to_string(),
+        ));
+    }
+    if items.len() == 1 && ek_to_weekday(unsafe { items[0].dayOfTheWeek() }) == Some(old_wd) {
+        let new_day = unsafe { EKRecurrenceDayOfWeek::dayOfWeek(weekday_to_ek(new_wd)) };
+        return Ok(Some(NSArray::from_retained_slice(&[new_day])));
+    }
+    Ok(None)
+}
+
+fn plan_future_ek_rule(
+    orig_rules: Option<&NSArray<EKRecurrenceRule>>,
+    changes_recurrence: &Option<Option<String>>,
+    master_sched: &EkSchedule,
+    target_occ_start: Timestamp,
+    wd_shift: Option<(Weekday, Weekday)>,
+    display_tz: &TimeZone,
+) -> Result<Option<Retained<EKRecurrenceRule>>, StoreError> {
+    match changes_recurrence {
+        Some(None) => Err(StoreError::InvalidInput(
+            "`--no-repeat` requires `--span all`".to_string(),
+        )),
+        Some(Some(raw)) => {
+            let parsed = RRule::parse(raw).map_err(StoreError::InvalidInput)?;
+            Ok(Some(rrule_to_ek_rule(&parsed, display_tz)?))
         }
-        .to_rrule_string(),
-    )
+        None => {
+            let Some(arr) = orig_rules else {
+                return Ok(None);
+            };
+            let rules = arr.to_vec();
+            let Some(orig) = rules.first() else {
+                return Ok(None);
+            };
+
+            let total_count = unsafe { orig.recurrenceEnd() }
+                .map(|end| unsafe { end.occurrenceCount() })
+                .unwrap_or(0);
+            let has_count = total_count > 0;
+            let days_override = shifted_days_for_ek_rule(orig, wd_shift)?;
+
+            if !has_count && days_override.is_none() {
+                return Ok(None);
+            }
+            if rules.len() > 1 {
+                return Err(StoreError::InvalidInput(
+                    "cannot modify recurrence on an event with multiple recurrence rules; specify `--repeat` explicitly"
+                        .to_string(),
+                ));
+            }
+
+            let end_override = if has_count {
+                let all_day = matches!(master_sched, EkSchedule::AllDay { .. });
+                let Some(v1_rule) = ek_rule_to_v1_rrule(orig, all_day, display_tz) else {
+                    return Err(StoreError::InvalidInput(
+                        "cannot split COUNT-bounded recurrence rule outside the supported RRULE subset; specify `--repeat` explicitly"
+                            .to_string(),
+                    ));
+                };
+                let before_count = count_rule_occurrences_before(
+                    &v1_rule,
+                    master_sched,
+                    target_occ_start,
+                    display_tz,
+                );
+                let rem = total_count.saturating_sub(before_count);
+                if rem == 0 {
+                    return Err(StoreError::InvalidInput(
+                        "no remaining occurrences for future span".to_string(),
+                    ));
+                }
+                Some(Some(unsafe {
+                    EKRecurrenceEnd::recurrenceEndWithOccurrenceCount(rem)
+                }))
+            } else {
+                None
+            };
+
+            let cloned = clone_ek_rule_with(
+                orig,
+                days_override.as_deref().map(Some),
+                end_override.as_ref().map(|opt| opt.as_deref()),
+            )?;
+            Ok(Some(cloned))
+        }
+    }
+}
+
+fn plan_all_ek_rule(
+    orig_rules: Option<&NSArray<EKRecurrenceRule>>,
+    changes_recurrence: &Option<Option<String>>,
+    wd_shift: Option<(Weekday, Weekday)>,
+    display_tz: &TimeZone,
+) -> Result<Option<Option<Retained<EKRecurrenceRule>>>, StoreError> {
+    match changes_recurrence {
+        Some(None) => Ok(Some(None)),
+        Some(Some(raw)) => {
+            let parsed = RRule::parse(raw).map_err(StoreError::InvalidInput)?;
+            Ok(Some(Some(rrule_to_ek_rule(&parsed, display_tz)?)))
+        }
+        None => {
+            if wd_shift.is_none() {
+                return Ok(None);
+            }
+            let Some(arr) = orig_rules else {
+                return Ok(None);
+            };
+            let rules = arr.to_vec();
+            let Some(orig) = rules.first() else {
+                return Ok(None);
+            };
+            let Some(new_days) = shifted_days_for_ek_rule(orig, wd_shift)? else {
+                return Ok(None);
+            };
+            if rules.len() > 1 {
+                return Err(StoreError::InvalidInput(
+                    "cannot shift weekday on an event with multiple recurrence rules; specify `--repeat` explicitly"
+                        .to_string(),
+                ));
+            }
+            let cloned = clone_ek_rule_with(orig, Some(Some(&new_days)), None)?;
+            Ok(Some(Some(cloned)))
+        }
+    }
 }
 
 fn ek_event_occurrence_start(
@@ -688,13 +989,10 @@ impl EkSchedule {
         }
     }
 
-    fn weekday(&self, display_tz: &TimeZone) -> Weekday {
+    fn weekday(&self) -> Weekday {
         match self {
             EkSchedule::Timed { start, tz, .. } => tz.to_datetime(*start).weekday(),
-            EkSchedule::AllDay { start_date, .. } => {
-                let _ = display_tz;
-                start_date.weekday()
-            }
+            EkSchedule::AllDay { start_date, .. } => start_date.weekday(),
         }
     }
 }
@@ -1081,32 +1379,10 @@ fn apply_ek_field_changes(
     Ok(())
 }
 
-fn set_ek_recurrence(
-    ev: &EKEvent,
-    rule: Option<&RRule>,
-    display_tz: &TimeZone,
-) -> Result<(), StoreError> {
+fn set_ek_recurrence_rule(ev: &EKEvent, rule: Option<&EKRecurrenceRule>) {
     unsafe { ev.setRecurrenceRules(None) };
     if let Some(r) = rule {
-        let ek_rule = rrule_to_ek_rule(r, display_tz)?;
-        unsafe { ev.addRecurrenceRule(&ek_rule) };
-    }
-    Ok(())
-}
-
-fn read_ek_rrule(ev: &EKEvent, display_tz: &TimeZone) -> Option<RRule> {
-    let all_day = unsafe { ev.isAllDay() };
-    let rules = unsafe { ev.recurrenceRules() }?;
-    let first = rules.to_vec().into_iter().next()?;
-    let raw = ek_rule_to_rrule_string(&first, all_day, display_tz)?;
-    RRule::parse(&raw).ok()
-}
-
-fn shift_single_byday(rule: &mut RRule, shift: Option<(Weekday, Weekday)>) {
-    if let Some((old_wd, new_wd)) = shift
-        && rule.by_day.as_deref() == Some(&[old_wd])
-    {
-        rule.by_day = Some(vec![new_wd]);
+        unsafe { ev.addRecurrenceRule(r) };
     }
 }
 
@@ -1326,16 +1602,7 @@ impl CalendarStore for EventKitStore {
 
         autoreleasepool(|_| {
             let store = unsafe { EKEventStore::new() };
-            let ns_cal_id = NSString::from_str(&event.calendar_id);
-            let cal = unsafe { store.calendarWithIdentifier(&ns_cal_id) }.ok_or_else(|| {
-                StoreError::NotFound(format!("calendar not found: {}", event.calendar_id))
-            })?;
-            if !unsafe { cal.allowsContentModifications() } {
-                let cal_title = unsafe { cal.title() }.to_string();
-                return Err(StoreError::InvalidInput(format!(
-                    "calendar `{cal_title}` is read-only"
-                )));
-            }
+            let cal = resolve_writable_calendar(&store, &event.calendar_id)?;
 
             let ek_ev = unsafe { EKEvent::eventWithEventStore(&store) };
             unsafe {
@@ -1343,53 +1610,22 @@ impl CalendarStore for EventKitStore {
                 ek_ev.setTitle(Some(&NSString::from_str(&event.title)));
             }
 
-            match event.timing {
-                NewEventTiming::Timed { start, end } => {
-                    if end <= start {
-                        return Err(StoreError::InvalidInput(
-                            "event end must be after start".to_string(),
-                        ));
-                    }
-                    let ns_tz = display_tz
-                        .iana_name()
-                        .and_then(|name| NSTimeZone::timeZoneWithName(&NSString::from_str(name)))
-                        .unwrap_or_else(NSTimeZone::localTimeZone);
-                    unsafe {
-                        ek_ev.setAllDay(false);
-                        ek_ev.setTimeZone(Some(&ns_tz));
-                        ek_ev.setStartDate(Some(&timestamp_to_nsdate(start)));
-                        ek_ev.setEndDate(Some(&timestamp_to_nsdate(end)));
-                    }
-                }
+            let sched = match event.timing {
+                NewEventTiming::Timed { start, end } => EkSchedule::Timed {
+                    start,
+                    duration: end.duration_since(start),
+                    tz: display_tz.clone(),
+                    has_explicit_tz: true,
+                },
                 NewEventTiming::AllDay {
                     start_date,
                     day_count,
-                } => {
-                    if day_count < 1 {
-                        return Err(StoreError::InvalidInput(
-                            "all-day event must span at least one day".to_string(),
-                        ));
-                    }
-                    let start_ts = date_midnight_in_tz(start_date, display_tz)
-                        .map_err(StoreError::InvalidInput)?;
-                    let last_date = start_date
-                        .checked_add(Span::new().days(day_count - 1))
-                        .map_err(|e| StoreError::InvalidInput(format!("invalid date span: {e}")))?;
-                    let end_ts = display_tz
-                        .to_timestamp(last_date.at(23, 59, 59, 0))
-                        .map_err(|e| {
-                            StoreError::InvalidInput(format!(
-                                "cannot resolve end date {last_date}: {e}"
-                            ))
-                        })?;
-                    unsafe {
-                        ek_ev.setAllDay(true);
-                        ek_ev.setTimeZone(None);
-                        ek_ev.setStartDate(Some(&timestamp_to_nsdate(start_ts)));
-                        ek_ev.setEndDate(Some(&timestamp_to_nsdate(end_ts)));
-                    }
-                }
-            }
+                } => EkSchedule::AllDay {
+                    start_date,
+                    day_count,
+                },
+            };
+            write_ek_schedule(&ek_ev, &sched, display_tz)?;
 
             if let Some(loc) = &event.location
                 && !loc.is_empty()
@@ -1465,9 +1701,10 @@ impl CalendarStore for EventKitStore {
                     }
                     let cur_sched = read_ek_schedule(&master, display_tz)?;
                     let new_sched = apply_ek_schedule_changes(&cur_sched, &changes, display_tz)?;
-                    let new_rule = match &changes.recurrence {
+                    let new_ek_rule = match &changes.recurrence {
                         Some(Some(raw)) => {
-                            Some(Some(RRule::parse(raw).map_err(StoreError::InvalidInput)?))
+                            let parsed = RRule::parse(raw).map_err(StoreError::InvalidInput)?;
+                            Some(Some(rrule_to_ek_rule(&parsed, display_tz)?))
                         }
                         Some(None) => Some(None),
                         None => None,
@@ -1475,8 +1712,8 @@ impl CalendarStore for EventKitStore {
 
                     write_ek_schedule(&master, &new_sched, display_tz)?;
                     apply_ek_field_changes(&master, target_cal.as_deref(), &changes)?;
-                    if let Some(rule_opt) = new_rule {
-                        set_ek_recurrence(&master, rule_opt.as_ref(), display_tz)?;
+                    if let Some(rule_opt) = new_ek_rule {
+                        set_ek_recurrence_rule(&master, rule_opt.as_deref());
                     }
 
                     unsafe { store.saveEvent_span_commit_error(&master, EKSpan::ThisEvent, true) }
@@ -1547,49 +1784,26 @@ impl CalendarStore for EventKitStore {
 
                         let master_sched = read_ek_schedule(&master, display_tz)?;
                         let target_sched = read_ek_schedule(&target, display_tz)?;
-                        let old_wd = target_sched.weekday(display_tz);
+                        let old_wd = target_sched.weekday();
                         let new_sched =
                             apply_ek_schedule_changes(&target_sched, &changes, display_tz)?;
-                        let new_wd = new_sched.weekday(display_tz);
+                        let new_wd = new_sched.weekday();
                         let wd_shift = (new_wd != old_wd).then_some((old_wd, new_wd));
 
-                        let orig_rule = read_ek_rrule(&master, display_tz);
-                        let tail_rule = match &changes.recurrence {
-                            Some(Some(raw)) => {
-                                Some(RRule::parse(raw).map_err(StoreError::InvalidInput)?)
-                            }
-                            None => match &orig_rule {
-                                Some(rule) => {
-                                    let mut r = if let Some(total) = rule.count {
-                                        let before_count = count_rule_occurrences_before(
-                                            rule,
-                                            &master_sched,
-                                            target_occ_start,
-                                            display_tz,
-                                        );
-                                        let rem = total.saturating_sub(before_count);
-                                        if rem == 0 {
-                                            return Err(StoreError::InvalidInput(
-                                                "no remaining occurrences for future span"
-                                                    .to_string(),
-                                            ));
-                                        }
-                                        rule.with_count(rem)
-                                    } else {
-                                        rule.clone()
-                                    };
-                                    shift_single_byday(&mut r, wd_shift);
-                                    Some(r)
-                                }
-                                None => None,
-                            },
-                            Some(None) => unreachable!("handled above"),
-                        };
+                        let orig_rules = unsafe { master.recurrenceRules() };
+                        let tail_ek_rule = plan_future_ek_rule(
+                            orig_rules.as_deref(),
+                            &changes.recurrence,
+                            &master_sched,
+                            target_occ_start,
+                            wd_shift,
+                            display_tz,
+                        )?;
 
                         write_ek_schedule(&target, &new_sched, display_tz)?;
                         apply_ek_field_changes(&target, target_cal.as_deref(), &changes)?;
-                        if let Some(ref rule) = tail_rule {
-                            set_ek_recurrence(&target, Some(rule), display_tz)?;
+                        if let Some(ref ek_rule) = tail_ek_rule {
+                            set_ek_recurrence_rule(&target, Some(ek_rule));
                         }
 
                         unsafe {
@@ -1605,21 +1819,27 @@ impl CalendarStore for EventKitStore {
 
                         // Verify the split tail carries the expected recurrence rule (e.g.
                         // remaining COUNT); if EventKit rewrote it during the split, fix it up.
-                        if let Some(ref expected_rule) = tail_rule {
-                            let expected_str = expected_rule.to_rrule_string();
+                        if let Some(ref expected_ek_rule) = tail_ek_rule {
+                            let expected_all_day = matches!(new_sched, EkSchedule::AllDay { .. });
+                            let expected_str = ek_rule_to_rrule_string(
+                                expected_ek_rule,
+                                expected_all_day,
+                                display_tz,
+                            );
                             let fresh = unsafe { EKEventStore::new() };
                             let ns_new_id = NSString::from_str(&new_series_id);
                             if let Some(new_master) =
                                 unsafe { fresh.eventWithIdentifier(&ns_new_id) }
                             {
-                                let actual_str = read_ek_rrule(&new_master, display_tz)
-                                    .map(|r| r.to_rrule_string());
-                                if actual_str.as_deref() != Some(expected_str.as_str()) {
-                                    set_ek_recurrence(
-                                        &new_master,
-                                        Some(expected_rule),
-                                        display_tz,
-                                    )?;
+                                let actual_all_day = unsafe { new_master.isAllDay() };
+                                let actual_str =
+                                    unsafe { new_master.recurrenceRules() }.and_then(|rules| {
+                                        rules.to_vec().into_iter().next().and_then(|r| {
+                                            ek_rule_to_rrule_string(&r, actual_all_day, display_tz)
+                                        })
+                                    });
+                                if expected_str.is_some() && actual_str != expected_str {
+                                    set_ek_recurrence_rule(&new_master, Some(expected_ek_rule));
                                     unsafe {
                                         fresh.saveEvent_span_commit_error(
                                             &new_master,
@@ -1664,27 +1884,18 @@ impl CalendarStore for EventKitStore {
                             display_tz,
                         )?;
 
-                        let new_rule_change: Option<Option<RRule>> = match &changes.recurrence {
-                            Some(None) => Some(None),
-                            Some(Some(raw)) => {
-                                Some(Some(RRule::parse(raw).map_err(StoreError::InvalidInput)?))
-                            }
-                            None => {
-                                if wd_shift.is_some() {
-                                    read_ek_rrule(&master, display_tz).map(|mut r| {
-                                        shift_single_byday(&mut r, wd_shift);
-                                        Some(r)
-                                    })
-                                } else {
-                                    None
-                                }
-                            }
-                        };
+                        let orig_rules = unsafe { master.recurrenceRules() };
+                        let new_rule_change = plan_all_ek_rule(
+                            orig_rules.as_deref(),
+                            &changes.recurrence,
+                            wd_shift,
+                            display_tz,
+                        )?;
 
                         write_ek_schedule(&master, &new_master_sched, display_tz)?;
                         apply_ek_field_changes(&master, target_cal.as_deref(), &changes)?;
                         if let Some(rule_opt) = new_rule_change {
-                            set_ek_recurrence(&master, rule_opt.as_ref(), display_tz)?;
+                            set_ek_recurrence_rule(&master, rule_opt.as_deref());
                         }
 
                         unsafe {
@@ -2143,6 +2354,263 @@ mod tests {
             assert_eq!(
                 ek_rule_to_rrule_string(&rule_yearday, false, &rome).as_deref(),
                 Some("FREQ=YEARLY;BYYEARDAY=1,-1")
+            );
+        });
+    }
+
+    #[test]
+    fn plan_future_ek_rule_preserves_unmodified_complex_rules_and_refuses_lossy_edits() {
+        autoreleasepool(|_| {
+            let rome = TimeZone::get("Europe/Rome").unwrap();
+            let master_start = rome
+                .to_timestamp(jiff::civil::DateTime::constant(2030, 1, 7, 9, 0, 0, 0))
+                .unwrap();
+            let third_occ = rome
+                .to_timestamp(jiff::civil::DateTime::constant(2030, 1, 21, 9, 0, 0, 0))
+                .unwrap();
+            let master_sched = EkSchedule::Timed {
+                start: master_start,
+                duration: SignedDuration::from_mins(15),
+                tz: rome.clone(),
+                has_explicit_tz: true,
+            };
+
+            // 1. Complex Calendar.app rule (BYDAY=1MO, no COUNT) with title-only edit:
+            //    must return Ok(None) so EventKit splits natively without rewriting the rule.
+            let first_mon =
+                unsafe { EKRecurrenceDayOfWeek::dayOfWeek_weekNumber(EKWeekday::Monday, 1) };
+            let days_1mo = NSArray::from_retained_slice(&[first_mon]);
+            let rule_1mo = unsafe {
+                EKRecurrenceRule::initRecurrenceWithFrequency_interval_daysOfTheWeek_daysOfTheMonth_monthsOfTheYear_weeksOfTheYear_daysOfTheYear_setPositions_end(
+                    EKRecurrenceRule::alloc(),
+                    EKRecurrenceFrequency::Monthly,
+                    1,
+                    Some(&days_1mo),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            let rules_1mo = NSArray::from_retained_slice(&[rule_1mo]);
+            let planned = plan_future_ek_rule(
+                Some(&rules_1mo),
+                &None,
+                &master_sched,
+                third_occ,
+                None,
+                &rome,
+            )
+            .expect("title-only future split on 1MO should succeed");
+            assert!(
+                planned.is_none(),
+                "must not rewrite rule when neither COUNT, weekday, nor --repeat changed"
+            );
+
+            // 2. Complex rule (BYDAY=1MO) WITH weekday shift -> must refuse with InvalidInput.
+            let err = plan_future_ek_rule(
+                Some(&rules_1mo),
+                &None,
+                &master_sched,
+                third_occ,
+                Some((Weekday::Monday, Weekday::Tuesday)),
+                &rome,
+            )
+            .expect_err("weekday shift on ordinal BYDAY must be refused");
+            assert!(matches!(err, StoreError::InvalidInput(_)), "got {err:?}");
+
+            // 3. Complex rule (BYDAY=1MO) WITH COUNT=10 -> must refuse with InvalidInput
+            //    rather than corrupting the rule into BYDAY=MO.
+            let end_10 = unsafe { EKRecurrenceEnd::recurrenceEndWithOccurrenceCount(10) };
+            let rule_1mo_count = unsafe {
+                EKRecurrenceRule::initRecurrenceWithFrequency_interval_daysOfTheWeek_daysOfTheMonth_monthsOfTheYear_weeksOfTheYear_daysOfTheYear_setPositions_end(
+                    EKRecurrenceRule::alloc(),
+                    EKRecurrenceFrequency::Monthly,
+                    1,
+                    Some(&days_1mo),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&end_10),
+                )
+            };
+            let rules_1mo_count = NSArray::from_retained_slice(&[rule_1mo_count]);
+            let err = plan_future_ek_rule(
+                Some(&rules_1mo_count),
+                &None,
+                &master_sched,
+                third_occ,
+                None,
+                &rome,
+            )
+            .expect_err("COUNT split on unsupported rule must be refused");
+            assert!(matches!(err, StoreError::InvalidInput(_)), "got {err:?}");
+
+            // 4. Supported v1 rule with COUNT=10 split at 3rd occurrence -> COUNT=8.
+            let v1 = RRule::parse("FREQ=WEEKLY;BYDAY=MO;COUNT=10").unwrap();
+            let ek_v1 = rrule_to_ek_rule(&v1, &rome).unwrap();
+            let rules_v1 = NSArray::from_retained_slice(&[ek_v1]);
+            let tail = plan_future_ek_rule(
+                Some(&rules_v1),
+                &None,
+                &master_sched,
+                third_occ,
+                None,
+                &rome,
+            )
+            .expect("v1 COUNT split should succeed")
+            .expect("COUNT adjustment must return a replacement rule");
+            assert_eq!(
+                ek_rule_to_rrule_string(&tail, false, &rome).as_deref(),
+                Some("FREQ=WEEKLY;BYDAY=MO;COUNT=8")
+            );
+
+            // 5. Rule with extra component (BYMONTH=6) + plain BYDAY=MO + weekday shift
+            //    -> preserves BYMONTH=6 while shifting MO -> TU.
+            let plain_mon = unsafe { EKRecurrenceDayOfWeek::dayOfWeek(EKWeekday::Monday) };
+            let days_mo = NSArray::from_retained_slice(&[plain_mon]);
+            let june = NSArray::from_retained_slice(&[NSNumber::numberWithInteger(6)]);
+            let rule_yearly_june = unsafe {
+                EKRecurrenceRule::initRecurrenceWithFrequency_interval_daysOfTheWeek_daysOfTheMonth_monthsOfTheYear_weeksOfTheYear_daysOfTheYear_setPositions_end(
+                    EKRecurrenceRule::alloc(),
+                    EKRecurrenceFrequency::Yearly,
+                    1,
+                    Some(&days_mo),
+                    None,
+                    Some(&june),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            let rules_june = NSArray::from_retained_slice(&[rule_yearly_june]);
+            let shifted = plan_future_ek_rule(
+                Some(&rules_june),
+                &None,
+                &master_sched,
+                third_occ,
+                Some((Weekday::Monday, Weekday::Tuesday)),
+                &rome,
+            )
+            .expect("weekday shift on plain BYDAY with BYMONTH should succeed")
+            .expect("weekday shift must return updated rule");
+            assert_eq!(
+                ek_rule_to_rrule_string(&shifted, false, &rome).as_deref(),
+                Some("FREQ=YEARLY;BYDAY=TU;BYMONTH=6")
+            );
+        });
+    }
+
+    #[test]
+    fn plan_all_ek_rule_preserves_components_and_refuses_ordinal_weekday_shift() {
+        autoreleasepool(|_| {
+            let rome = TimeZone::get("Europe/Rome").unwrap();
+
+            // 1. BYDAY=1MO with no weekday shift -> untouched (Ok(None)).
+            let first_mon =
+                unsafe { EKRecurrenceDayOfWeek::dayOfWeek_weekNumber(EKWeekday::Monday, 1) };
+            let days_1mo = NSArray::from_retained_slice(&[first_mon]);
+            let rule_1mo = unsafe {
+                EKRecurrenceRule::initRecurrenceWithFrequency_interval_daysOfTheWeek_daysOfTheMonth_monthsOfTheYear_weeksOfTheYear_daysOfTheYear_setPositions_end(
+                    EKRecurrenceRule::alloc(),
+                    EKRecurrenceFrequency::Monthly,
+                    1,
+                    Some(&days_1mo),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            let rules_1mo = NSArray::from_retained_slice(&[rule_1mo]);
+            assert!(
+                plan_all_ek_rule(Some(&rules_1mo), &None, None, &rome)
+                    .unwrap()
+                    .is_none()
+            );
+
+            // 2. BYDAY=1MO with weekday shift -> refused with InvalidInput.
+            let err = plan_all_ek_rule(
+                Some(&rules_1mo),
+                &None,
+                Some((Weekday::Monday, Weekday::Tuesday)),
+                &rome,
+            )
+            .expect_err("weekday shift on ordinal BYDAY must be refused");
+            assert!(matches!(err, StoreError::InvalidInput(_)), "got {err:?}");
+
+            // 3. BYDAY=MO;BYMONTH=6 with weekday shift -> preserves BYMONTH=6, shifts MO -> TU.
+            let plain_mon = unsafe { EKRecurrenceDayOfWeek::dayOfWeek(EKWeekday::Monday) };
+            let days_mo = NSArray::from_retained_slice(&[plain_mon]);
+            let june = NSArray::from_retained_slice(&[NSNumber::numberWithInteger(6)]);
+            let rule_june = unsafe {
+                EKRecurrenceRule::initRecurrenceWithFrequency_interval_daysOfTheWeek_daysOfTheMonth_monthsOfTheYear_weeksOfTheYear_daysOfTheYear_setPositions_end(
+                    EKRecurrenceRule::alloc(),
+                    EKRecurrenceFrequency::Yearly,
+                    1,
+                    Some(&days_mo),
+                    None,
+                    Some(&june),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            let rules_june = NSArray::from_retained_slice(&[rule_june]);
+            let updated = plan_all_ek_rule(
+                Some(&rules_june),
+                &None,
+                Some((Weekday::Monday, Weekday::Tuesday)),
+                &rome,
+            )
+            .expect("weekday shift on plain BYDAY with BYMONTH should succeed")
+            .expect("rule update expected")
+            .expect("replacement rule expected");
+            assert_eq!(
+                ek_rule_to_rrule_string(&updated, false, &rome).as_deref(),
+                Some("FREQ=YEARLY;BYDAY=TU;BYMONTH=6")
+            );
+
+            // 4. Multi-day BYDAY=MO,WE,FR with weekday shift -> untouched (Ok(None)).
+            let multi_v1 = RRule::parse("FREQ=WEEKLY;BYDAY=MO,WE,FR").unwrap();
+            let ek_multi = rrule_to_ek_rule(&multi_v1, &rome).unwrap();
+            let rules_multi = NSArray::from_retained_slice(&[ek_multi]);
+            assert!(
+                plan_all_ek_rule(
+                    Some(&rules_multi),
+                    &None,
+                    Some((Weekday::Monday, Weekday::Tuesday)),
+                    &rome,
+                )
+                .unwrap()
+                .is_none()
+            );
+
+            // 5. Explicit --no-repeat on BYDAY=1MO -> Ok(Some(None)).
+            let cleared = plan_all_ek_rule(Some(&rules_1mo), &Some(None), None, &rome).unwrap();
+            assert!(matches!(cleared, Some(None)));
+
+            // 6. Explicit --repeat on BYDAY=1MO -> replaces with requested rule.
+            let replaced = plan_all_ek_rule(
+                Some(&rules_1mo),
+                &Some(Some("FREQ=DAILY".to_string())),
+                None,
+                &rome,
+            )
+            .unwrap()
+            .expect("update expected")
+            .expect("replacement rule expected");
+            assert_eq!(
+                ek_rule_to_rrule_string(&replaced, false, &rome).as_deref(),
+                Some("FREQ=DAILY")
             );
         });
     }
