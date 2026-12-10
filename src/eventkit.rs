@@ -608,7 +608,7 @@ fn refit_rule_end(
     let last_day = match old {
         EkSchedule::AllDay { .. } => Some(TimeZone::UTC.to_datetime(end_ts).date()),
         EkSchedule::Timed { start, tz, .. } => {
-            last_day_until(tz.to_datetime(end_ts), tz.to_datetime(*start).time())
+            last_day_until(end_ts, tz.to_datetime(*start).time(), tz)
         }
     }
     .ok_or_else(|| {
@@ -665,8 +665,12 @@ fn truncate_split_original(
         return Ok(());
     }
     set_ek_recurrence_rule(&orig, Some(&truncated));
-    unsafe { store.saveEvent_span_commit_error(&orig, EKSpan::FutureEvents, true) }
-        .map_err(|e| ns_error_to_store_error("failed to truncate the split series", &e))
+    unsafe { store.saveEvent_span_commit_error(&orig, EKSpan::FutureEvents, true) }.map_err(|e| {
+        ns_error_to_store_error(
+            "split saved, but failed to end the original series before it",
+            &e,
+        )
+    })
 }
 
 fn shifted_days_for_ek_rule(
@@ -1931,7 +1935,7 @@ impl CalendarStore for EventKitStore {
                             tail_ek_rule = refit_rule_end(
                                 tail_ek_rule,
                                 orig_rules.as_deref(),
-                                &target_sched,
+                                &master_sched,
                                 matches!(new_sched, EkSchedule::AllDay { .. }),
                                 display_tz,
                             )?;
@@ -2007,7 +2011,9 @@ impl CalendarStore for EventKitStore {
                             }
                         }
 
-                        if new_series_id != series_id {
+                        if new_series_id != series_id
+                            && target_occ_start > master_sched.start_timestamp(display_tz)?
+                        {
                             truncate_split_original(series_id, target_occ_start, display_tz)?;
                         }
 

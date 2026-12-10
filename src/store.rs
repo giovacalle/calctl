@@ -225,9 +225,7 @@ fn fit_until(
         }
         (Some(Until::Timestamp(ts)), EventSchedule::AllDay { .. }) => {
             let last_day = match bounded {
-                EventSchedule::Timed { dtstart, tz, .. } => {
-                    last_day_until(tz.to_datetime(ts), dtstart.time())
-                }
+                EventSchedule::Timed { dtstart, tz, .. } => last_day_until(ts, dtstart.time(), tz),
                 EventSchedule::AllDay { .. } => Some(display_tz.to_datetime(ts).date()),
             }
             .ok_or_else(|| {
@@ -240,13 +238,17 @@ fn fit_until(
     Ok(rule.with_until(fitted))
 }
 
-/// The day of the last occurrence starting at `start_time` on or before `until`, both
-/// civil times in the series' zone. `None` only on date overflow.
-pub(crate) fn last_day_until(until: DateTime, start_time: Time) -> Option<Date> {
-    if until.time() >= start_time {
-        Some(until.date())
+/// The day of the last occurrence on or before `until` of a series starting at
+/// `start_time` in `tz`: `until`'s day when that day's start, resolved in `tz` as the
+/// rule expansion resolves it (a start in a DST gap moves later), is not after
+/// `until`, else the day before. `None` only when the day cannot be resolved.
+pub(crate) fn last_day_until(until: Timestamp, start_time: Time, tz: &TimeZone) -> Option<Date> {
+    let until_day = tz.to_datetime(until).date();
+    let start_that_day = tz.to_timestamp(until_day.to_datetime(start_time)).ok()?;
+    if start_that_day <= until {
+        Some(until_day)
     } else {
-        until.date().yesterday().ok()
+        until_day.yesterday().ok()
     }
 }
 

@@ -832,6 +832,15 @@ fn future_split_of_all_day_series_keeps_last_day(h: &Harness) {
 
     assert_all_day_april_days(h, &series_id, 1..=2, "FREQ=DAILY;UNTIL=20300402");
     assert_all_day_april_days(h, tail_id, 3..=5, "FREQ=DAILY;UNTIL=20300405");
+    assert_titles(h, &series_id, "Daily until");
+    assert_titles(h, tail_id, "T");
+}
+
+/// Asserts that every occurrence of `series_id` in April 2030 is titled `title`.
+fn assert_titles(h: &Harness, series_id: &str, title: &str) {
+    for occ in april_2030_occurrences(h, series_id) {
+        assert_eq!(occ["title"], title, "{occ}");
+    }
 }
 
 /// Issue #21, bug 2: a future split that makes the tail of an all-day series timed
@@ -845,6 +854,8 @@ fn future_split_to_timed_keeps_original_days(h: &Harness) {
         &third_id,
         "--span",
         "future",
+        "--title",
+        "T",
         "--all-day",
         "false",
         "--start",
@@ -862,6 +873,8 @@ fn future_split_to_timed_keeps_original_days(h: &Harness) {
 
     assert_all_day_april_days(h, &series_id, 1..=2, "FREQ=DAILY;UNTIL=20300402");
     assert_timed_april_days(h, tail_id, 3..=5, 9, &timed_until);
+    assert_titles(h, &series_id, "Daily until");
+    assert_titles(h, tail_id, "T");
 
     // The same split of an open-ended series.
     let open = h.run_json(&[
@@ -969,6 +982,65 @@ fn timed_to_all_day_switch_keeps_last_day_after_split(h: &Harness) {
         utc_rrule_stamp(h.local_ts(2030, 4, 4, 8, 59, 59))
     );
     assert_timed_april_days(h, &series_id, 1..=3, 9, &first_part_until);
+
+    // In a DST gap the split occurrence starts later than the series' start time, and
+    // so does the first part's UNTIL: the last day is still the day before the split.
+    if h.tz().iana_name() == Some("Europe/Rome") {
+        let night = h.run_json(&[
+            "add",
+            "--calendar",
+            h.calendar_id(),
+            "--title",
+            "Night",
+            "--start",
+            "2030-03-28T02:30",
+            "--duration",
+            "15m",
+            "--repeat",
+            "FREQ=DAILY;UNTIL=20300403",
+        ]);
+        let night_id = night["series_id"].as_str().expect("series_id");
+        let march_occurrences = || -> Vec<Value> {
+            h.run_json(&[
+                "events",
+                "--from",
+                "2030-03-27",
+                "--to",
+                "2030-04-05",
+                "--calendar",
+                h.calendar_id(),
+            ])
+            .as_array()
+            .expect("events array")
+            .iter()
+            .filter(|e| e["series_id"] == night_id)
+            .cloned()
+            .collect()
+        };
+        let gap_day = march_occurrences()
+            .into_iter()
+            .find(|e| {
+                e["start"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("2030-03-31"))
+            })
+            .expect("occurrence on the DST day");
+        assert_eq!(gap_day["start"], h.fmt_local(2030, 3, 31, 3, 30, 0));
+        let gap_id = gap_day["id"].as_str().expect("occurrence id");
+        h.run_json(&["update", gap_id, "--span", "future", "--title", "Tail"]);
+        let all_day = h.run_json(&["update", night_id, "--span", "all", "--all-day"]);
+        assert_eq!(all_day["recurrence"], "FREQ=DAILY;UNTIL=20300330");
+        let starts: Vec<Value> = march_occurrences()
+            .iter()
+            .map(|e| e["start"].clone())
+            .collect();
+        assert_eq!(
+            starts,
+            (28..=30)
+                .map(|d| json!(h.fmt_local(2030, 3, d, 0, 0, 0)))
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 fn update_span_all_changes_series(h: &Harness) {
