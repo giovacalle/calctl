@@ -569,3 +569,85 @@ fn limit_truncates_sorted_results() {
     assert_eq!(limited_list[0], full_list[0]);
     assert_eq!(limited_list[1], full_list[1]);
 }
+
+#[test]
+fn human_flag_prints_table() {
+    let tz = "Europe/Rome";
+    let daemon = Daemon::start_with_env(&[("TZ", tz)]);
+
+    // Default without --human remains JSON.
+    let cals_json = run_json(&["calendars"], &daemon, tz);
+    assert!(cals_json.is_array());
+    let evts_json = run_json(
+        &["events", "--from", "2030-01-06", "--to", "2030-01-22"],
+        &daemon,
+        tz,
+    );
+    assert!(evts_json.is_array());
+
+    // calendars --human (and global position --human calendars).
+    for args in [vec!["calendars", "--human"], vec!["--human", "calendars"]] {
+        let out = run_calctl_env(&args, daemon.socket_dir(), &[("TZ", tz)]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "expected exit 0 for {args:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty());
+        assert!(
+            serde_json::from_slice::<Value>(&out.stdout).is_err(),
+            "human output must not be JSON"
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("TITLE"), "missing TITLE header: {text}");
+        assert!(text.contains("Home"), "missing Home row: {text}");
+        assert!(text.contains("Work"), "missing Work row: {text}");
+    }
+
+    // events --human.
+    let out = run_calctl_env(
+        &[
+            "events",
+            "--human",
+            "--from",
+            "2030-01-06",
+            "--to",
+            "2030-01-22",
+        ],
+        daemon.socket_dir(),
+        &[("TZ", tz)],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected exit 0 for events --human, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+    assert!(
+        serde_json::from_slice::<Value>(&out.stdout).is_err(),
+        "human events output must not be JSON"
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("TITLE"), "missing TITLE header: {text}");
+    assert!(
+        text.contains("Team standup"),
+        "missing Team standup row: {text}"
+    );
+    assert!(
+        text.contains("Dentist appointment"),
+        "missing Dentist appointment row: {text}"
+    );
+
+    // Errors stay JSON on stderr even with --human.
+    let err_out = run_calctl_env(
+        &["get", "nope", "--human"],
+        daemon.socket_dir(),
+        &[("TZ", tz)],
+    );
+    assert_eq!(err_out.status.code(), Some(12));
+    assert!(err_out.stdout.is_empty());
+    let err = parse_stderr_error(&err_out);
+    assert_eq!(err["error"]["code"], "not_found");
+}

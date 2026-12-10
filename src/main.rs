@@ -21,6 +21,10 @@ use crate::store::InMemoryStore;
 #[derive(Parser)]
 #[command(name = "calctl", version, about = "Apple Calendar CLI and daemon")]
 struct Cli {
+    /// Print readable tables instead of JSON
+    #[arg(long, global = true)]
+    human: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -77,6 +81,87 @@ fn print_json(value: &Value) {
     let mut out = io::stdout().lock();
     let line = serde_json::to_string(value).expect("JSON serialization cannot fail");
     let _ = writeln!(out, "{line}");
+}
+
+fn print_table(headers: &[&str], rows: &[Vec<String>]) {
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for row in rows {
+        for (idx, cell) in row.iter().enumerate() {
+            if let Some(w) = widths.get_mut(idx) {
+                *w = (*w).max(cell.chars().count());
+            }
+        }
+    }
+
+    let mut out = io::stdout().lock();
+    let write_row = |out: &mut io::StdoutLock<'_>, cells: &[&str]| {
+        let last = cells.len().saturating_sub(1);
+        for (idx, cell) in cells.iter().enumerate() {
+            if idx == last {
+                let _ = write!(out, "{cell}");
+            } else {
+                let pad = widths[idx].saturating_sub(cell.chars().count()) + 2;
+                let _ = write!(out, "{cell}{:pad$}", "");
+            }
+        }
+        let _ = writeln!(out);
+    };
+
+    write_row(&mut out, headers);
+    for row in rows {
+        let refs: Vec<&str> = row.iter().map(String::as_str).collect();
+        write_row(&mut out, &refs);
+    }
+}
+
+fn print_human_calendars(value: &Value) {
+    let rows: Vec<Vec<String>> = value
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|c| {
+                    vec![
+                        c["id"].as_str().unwrap_or("").to_string(),
+                        c["title"].as_str().unwrap_or("").to_string(),
+                        c["source"].as_str().unwrap_or("").to_string(),
+                        if c["writable"].as_bool().unwrap_or(false) {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                        .to_string(),
+                        if c["default"].as_bool().unwrap_or(false) {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                        .to_string(),
+                    ]
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    print_table(&["ID", "TITLE", "SOURCE", "WRITABLE", "DEFAULT"], &rows);
+}
+
+fn print_human_events(value: &Value) {
+    let rows: Vec<Vec<String>> = value
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|e| {
+                    vec![
+                        e["start"].as_str().unwrap_or("").to_string(),
+                        e["end"].as_str().unwrap_or("").to_string(),
+                        e["calendar_title"].as_str().unwrap_or("").to_string(),
+                        e["title"].as_str().unwrap_or("").to_string(),
+                        e["id"].as_str().unwrap_or("").to_string(),
+                    ]
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    print_table(&["START", "END", "CALENDAR", "TITLE", "ID"], &rows);
 }
 
 fn print_error(error: ErrorBody) -> ExitCode {
@@ -180,9 +265,23 @@ fn main() -> ExitCode {
         },
     };
 
+    let human_kind = match &cli.command {
+        Command::Calendars => Some("calendars"),
+        Command::Events { .. } => Some("events"),
+        _ => None,
+    };
+
     match run(cli.command) {
         Ok(Some(value)) => {
-            print_json(&value);
+            if cli.human {
+                match human_kind {
+                    Some("calendars") => print_human_calendars(&value),
+                    Some("events") => print_human_events(&value),
+                    _ => print_json(&value),
+                }
+            } else {
+                print_json(&value);
+            }
             ExitCode::SUCCESS
         }
         Ok(None) => ExitCode::SUCCESS,
