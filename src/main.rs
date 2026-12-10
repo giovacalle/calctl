@@ -4,6 +4,8 @@ mod daemon;
 #[cfg(target_os = "macos")]
 mod eventkit;
 #[cfg(target_os = "macos")]
+mod install;
+#[cfg(target_os = "macos")]
 mod launchd;
 mod protocol;
 mod store;
@@ -53,6 +55,19 @@ enum DaemonCommand {
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         idle_timeout: Option<u64>,
     },
+    /// Build, sign, and register the macOS EventKit LaunchAgent
+    #[cfg(target_os = "macos")]
+    Install {
+        /// Maximum seconds to wait for Calendar access consent
+        #[arg(long, default_value_t = 120)]
+        wait: u64,
+    },
+    /// Report LaunchAgent load state, Calendar access, and daemon version
+    #[cfg(target_os = "macos")]
+    Status,
+    /// Remove the LaunchAgent, app bundle, sockets, signing keychain, and TCC entry
+    #[cfg(target_os = "macos")]
+    Uninstall,
     /// Run as a launchd socket-activated EventKit daemon (internal)
     #[cfg(target_os = "macos")]
     #[command(hide = true)]
@@ -112,6 +127,18 @@ fn run(command: Command) -> Result<Option<Value>, ErrorBody> {
             daemon::serve(&socket_dir, store, idle_timeout.map(Duration::from_secs))?;
             Ok(None)
         }
+        #[cfg(target_os = "macos")]
+        Command::Daemon {
+            command: DaemonCommand::Install { wait },
+        } => install::install(wait).map(Some),
+        #[cfg(target_os = "macos")]
+        Command::Daemon {
+            command: DaemonCommand::Status,
+        } => install::status().map(Some),
+        #[cfg(target_os = "macos")]
+        Command::Daemon {
+            command: DaemonCommand::Uninstall,
+        } => install::uninstall().map(Some),
         #[cfg(target_os = "macos")]
         Command::Daemon {
             command: DaemonCommand::Agent,
