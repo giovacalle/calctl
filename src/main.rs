@@ -636,9 +636,19 @@ fn run(command: Command) -> Result<Option<Value>, ErrorBody> {
     }
 }
 
+/// True when the invocation asks for help and the local binary answers it: help is
+/// requested (`-h`/`--help` before `--`, or the `help` subcommand) and local parsing
+/// stops, either to print help or with the usage error found first. Such invocations
+/// never reach SSH. When the command parses, the help token was an option value
+/// (`--duration --help`), so the command is forwarded as usual.
+fn is_local_help(raw_args: &[OsString]) -> bool {
+    let argv = std::iter::once(OsString::from("calctl")).chain(raw_args.iter().cloned());
+    remote::mentions_help(raw_args) && Cli::try_parse_from(argv).is_err()
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if !remote::should_handle_locally(&raw_args) {
+    if !remote::should_handle_locally(&raw_args) && !is_local_help(&raw_args) {
         match config::resolve_host() {
             Ok(Some(host)) => {
                 return match remote::exec(&host, &raw_args) {

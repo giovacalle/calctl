@@ -645,3 +645,35 @@ fn daemon_install_is_macos_only() {
         assert_eq!(err["error"]["code"], "usage");
     }
 }
+
+#[test]
+fn second_serve_on_live_socket_dir_fails_and_first_keeps_serving() {
+    let first = Daemon::start();
+
+    // `--idle-timeout` bounds the test if the second daemon wrongly takes over.
+    let second = Command::new(BIN)
+        .args(["daemon", "serve", "--idle-timeout", "1", "--socket-dir"])
+        .arg(first.socket_dir())
+        .env_remove("CALCTL_HOST")
+        .env_remove("CALCTL_SSH")
+        .output()
+        .expect("run second calctl daemon serve");
+    assert_eq!(
+        second.status.code(),
+        Some(10),
+        "stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let err = parse_stderr_error(&second);
+    assert_eq!(err["error"]["code"], "daemon_unavailable");
+    let message = err["error"]["message"].as_str().expect("message");
+    assert!(message.contains("already serving"), "message: {message}");
+
+    let out = run_calctl(&["ping"], first.socket_dir());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "first daemon must stay reachable; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

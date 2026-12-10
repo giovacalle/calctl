@@ -9,13 +9,29 @@ use crate::protocol::ErrorBody;
 
 /// Returns true when the invocation must stay local instead of forwarding over SSH:
 /// invocations without a subcommand (empty args, `--help`, `--version`, top-level
-/// flags) and the `daemon` subcommand.
+/// flags) and the `daemon` subcommand. Help for a subcommand is decided in `main`,
+/// from [`mentions_help`] and local clap parsing.
 pub fn should_handle_locally(args: &[OsString]) -> bool {
-    let first_subcommand = args.iter().find(|arg| !arg.as_bytes().starts_with(b"-"));
-    match first_subcommand {
+    match first_subcommand(args) {
         None => true,
         Some(cmd) => cmd.as_bytes() == b"daemon",
     }
+}
+
+/// Returns true when the arguments ask for help: `-h` or `--help` before a `--`
+/// separator, or `help` as the subcommand. Text that merely contains `--help`
+/// (`--title 'see --help'`, `--title=--help`) does not count.
+pub fn mentions_help(args: &[OsString]) -> bool {
+    let help_flag = args
+        .iter()
+        .map(|arg| arg.as_bytes())
+        .take_while(|arg| *arg != b"--")
+        .any(|arg| arg == b"-h" || arg == b"--help");
+    help_flag || first_subcommand(args).is_some_and(|cmd| cmd.as_bytes() == b"help")
+}
+
+fn first_subcommand(args: &[OsString]) -> Option<&OsString> {
+    args.iter().find(|arg| !arg.as_bytes().starts_with(b"-"))
 }
 
 pub fn shell_quote(arg: &str) -> String {
@@ -148,5 +164,18 @@ mod tests {
         assert!(!should_handle_locally(&to_os(&["ping"])));
         assert!(!should_handle_locally(&to_os(&["--human", "events"])));
         assert!(!should_handle_locally(&to_os(&["get", "--leading-dash"])));
+    }
+
+    #[test]
+    fn mentions_help_finds_help_flags_before_separator_and_help_subcommand() {
+        let to_os = |s: &[&str]| s.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(mentions_help(&to_os(&["events", "--help"])));
+        assert!(mentions_help(&to_os(&["events", "-h"])));
+        assert!(mentions_help(&to_os(&["--human", "help", "events"])));
+        assert!(mentions_help(&to_os(&["add", "--title", "--help"])));
+        assert!(!mentions_help(&to_os(&["add", "--title", "see --help"])));
+        assert!(!mentions_help(&to_os(&["add", "--title=--help"])));
+        assert!(!mentions_help(&to_os(&["get", "--", "--help"])));
+        assert!(!mentions_help(&to_os(&["events", "--search", "help"])));
     }
 }

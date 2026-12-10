@@ -188,6 +188,45 @@ enum EventSchedule {
     },
 }
 
+/// Parses a raw RRULE for an event with `schedule` and returns it with its canonical
+/// text, with `UNTIL` fitted to the schedule by [`fit_until`].
+fn canonical_rrule(
+    raw: &str,
+    schedule: &EventSchedule,
+    display_tz: &TimeZone,
+) -> Result<(RRule, String), StoreError> {
+    let rule = RRule::parse(raw).map_err(StoreError::InvalidInput)?;
+    let rule = fit_until(rule, schedule, display_tz)?;
+    let text = rule.to_rrule_string();
+    Ok((rule, text))
+}
+
+/// Gives `UNTIL` the value type of the event's start, as RFC 5545 requires and as
+/// EventKit stores and renders it. On a timed event a date-only `UNTIL` becomes the
+/// last second of that day in `display_tz` (a UTC date-time); on an all-day event a
+/// date-time `UNTIL` becomes its date in `display_tz`.
+fn fit_until(
+    rule: RRule,
+    schedule: &EventSchedule,
+    display_tz: &TimeZone,
+) -> Result<RRule, StoreError> {
+    let fitted = match (rule.until, schedule) {
+        (Some(Until::Date(day)), EventSchedule::Timed { .. }) => {
+            let end_of_day = display_tz
+                .to_timestamp(day.at(23, 59, 59, 0))
+                .map_err(|e| {
+                    StoreError::InvalidInput(format!("cannot resolve UNTIL date {day}: {e}"))
+                })?;
+            Until::Timestamp(end_of_day)
+        }
+        (Some(Until::Timestamp(ts)), EventSchedule::AllDay { .. }) => {
+            Until::Date(display_tz.to_datetime(ts).date())
+        }
+        _ => return Ok(rule),
+    };
+    Ok(rule.with_until(fitted))
+}
+
 impl EventSchedule {
     fn bounds(&self, display_tz: &TimeZone) -> Option<(Timestamp, Timestamp)> {
         match self {
@@ -1306,11 +1345,6 @@ impl CalendarStore for InMemoryStore {
     ) -> Result<EventOccurrence, StoreError> {
         let cal = self.ensure_writable_calendar(&event.calendar_id)?;
 
-        let rrule = match &event.recurrence {
-            Some(raw) => Some(RRule::parse(raw).map_err(StoreError::InvalidInput)?),
-            None => None,
-        };
-
         let schedule = match event.timing {
             NewEventTiming::Timed { start, end } => {
                 let duration = end.duration_since(start);
@@ -1342,6 +1376,14 @@ impl CalendarStore for InMemoryStore {
             }
         };
 
+        let (rrule, recurrence) = match &event.recurrence {
+            Some(raw) => {
+                let (rule, text) = canonical_rrule(raw, &schedule, display_tz)?;
+                (Some(rule), Some(text))
+            }
+            None => (None, None),
+        };
+
         let mut state = self.lock_state()?;
         let id = format!("mem-{}", state.next_id);
 
@@ -1353,7 +1395,7 @@ impl CalendarStore for InMemoryStore {
             location: event.location,
             notes: event.notes,
             url: event.url,
-            recurrence: event.recurrence,
+            recurrence,
             rrule,
             alarms: normalize_alarms(event.alarms),
             attendees: vec![],
@@ -1410,12 +1452,12 @@ impl CalendarStore for InMemoryStore {
                 )));
             }
 
-            let new_rrule = match &changes.recurrence {
-                Some(Some(raw)) => Some(RRule::parse(raw).map_err(StoreError::InvalidInput)?),
-                Some(None) | None => None,
-            };
             let new_schedule =
                 apply_schedule_changes(&state.events[idx].schedule, &changes, display_tz)?;
+            let new_recurrence = match &changes.recurrence {
+                Some(Some(raw)) => Some(canonical_rrule(raw, &new_schedule, display_tz)?),
+                Some(None) | None => None,
+            };
 
             let mut candidate = state.events[idx].clone();
             if let Some(cal_id) = changes.calendar_id {
@@ -1437,9 +1479,10 @@ impl CalendarStore for InMemoryStore {
             if let Some(alarms) = changes.alarms {
                 candidate.alarms = normalize_alarms(alarms);
             }
-            if let Some(rec) = changes.recurrence {
-                candidate.recurrence = rec;
-                candidate.rrule = new_rrule;
+            if changes.recurrence.is_some() {
+                let (rule, text) = new_recurrence.unzip();
+                candidate.recurrence = text;
+                candidate.rrule = rule;
             }
 
             let cal_title = self.calendar_title(&candidate.calendar_id);
@@ -1546,10 +1589,7 @@ impl CalendarStore for InMemoryStore {
                     .clone();
 
                 let (tail_rule, tail_rrule_str) = match &changes.recurrence {
-                    Some(Some(raw)) => {
-                        let parsed = RRule::parse(raw).map_err(StoreError::InvalidInput)?;
-                        (parsed, raw.clone())
-                    }
+                    Some(Some(raw)) => canonical_rrule(raw, &new_schedule, display_tz)?,
                     None => {
                         let mut rule = if let Some(total) = orig_rule.count {
                             let rem = total.saturating_sub(before_count);
@@ -1563,6 +1603,7 @@ impl CalendarStore for InMemoryStore {
                             orig_rule.clone()
                         };
                         shift_single_byday(&mut rule, wd_shift);
+                        let rule = fit_until(rule, &new_schedule, display_tz)?;
                         let s = rule.to_rrule_string();
                         (rule, s)
                     }
@@ -1714,18 +1755,21 @@ impl CalendarStore for InMemoryStore {
                         candidate.overrides.clear();
                     }
                     Some(Some(raw)) => {
-                        let parsed = RRule::parse(raw).map_err(StoreError::InvalidInput)?;
-                        candidate.recurrence = Some(raw.clone());
+                        let (parsed, text) = canonical_rrule(raw, &candidate.schedule, display_tz)?;
+                        candidate.recurrence = Some(text);
                         candidate.rrule = Some(parsed);
                         candidate.deleted_occurrences.clear();
                         candidate.overrides.clear();
                     }
                     None => {
-                        if let Some(rule) = candidate.rrule.as_mut()
-                            && wd_shift.is_some()
-                        {
-                            shift_single_byday(rule, wd_shift);
-                            candidate.recurrence = Some(rule.to_rrule_string());
+                        if let Some(rule) = candidate.rrule.clone() {
+                            let mut kept =
+                                fit_until(rule.clone(), &candidate.schedule, display_tz)?;
+                            shift_single_byday(&mut kept, wd_shift);
+                            if kept != rule {
+                                candidate.recurrence = Some(kept.to_rrule_string());
+                                candidate.rrule = Some(kept);
+                            }
                         }
                         if schedule_changed {
                             candidate.deleted_occurrences.clear();

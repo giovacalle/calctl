@@ -24,6 +24,18 @@ struct LogLine<'a> {
     outcome: &'a str,
 }
 
+/// `daemon.log` starts over when it is opened past this size, so it stays bounded.
+#[cfg(any(target_os = "macos", test))]
+const MAX_LOG_BYTES: u64 = 1024 * 1024;
+
+#[cfg(any(target_os = "macos", test))]
+fn truncate_if_over(file: &fs::File, cap: u64) -> io::Result<()> {
+    if file.metadata()?.len() > cap {
+        file.set_len(0)?;
+    }
+    Ok(())
+}
+
 pub enum LogSink {
     Stderr,
     #[cfg(target_os = "macos")]
@@ -62,6 +74,12 @@ impl LogSink {
                 )
             })?;
         let _ = fs::set_permissions(path, Permissions::from_mode(0o600));
+        truncate_if_over(&file, MAX_LOG_BYTES).map_err(|e| {
+            ErrorBody::new(
+                "daemon_unavailable",
+                format!("failed to truncate daemon log {}: {e}", path.display()),
+            )
+        })?;
         Ok(Self::File(Mutex::new(file)))
     }
 
@@ -170,6 +188,15 @@ impl Drop for ActiveGuard {
 }
 
 fn bind_socket(path: &Path) -> Result<UnixListener, ErrorBody> {
+    // A socket that still accepts connections belongs to a live daemon: removing it
+    // would leave that daemon running but unreachable.
+    if UnixStream::connect(path).is_ok() {
+        return Err(ErrorBody::new(
+            "daemon_unavailable",
+            format!("a daemon is already serving on {}", path.display()),
+        ));
+    }
+
     if let Err(e) = fs::remove_file(path)
         && e.kind() != ErrorKind::NotFound
     {
@@ -421,4 +448,40 @@ pub fn serve(
         let _ = handle.join();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file_with(len: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.log");
+        fs::write(&path, vec![b'x'; len]).expect("write log");
+        (dir, path)
+    }
+
+    fn open_append(path: &Path) -> fs::File {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("open log")
+    }
+
+    #[test]
+    fn log_over_cap_starts_over_and_appends_from_zero() {
+        let (_dir, path) = file_with(MAX_LOG_BYTES as usize + 1);
+        let mut file = open_append(&path);
+        truncate_if_over(&file, MAX_LOG_BYTES).expect("truncate");
+        writeln!(file, "fresh").expect("append");
+        assert_eq!(fs::read_to_string(&path).expect("read"), "fresh\n");
+    }
+
+    #[test]
+    fn log_at_or_under_cap_is_kept() {
+        let (_dir, path) = file_with(MAX_LOG_BYTES as usize);
+        let file = open_append(&path);
+        truncate_if_over(&file, MAX_LOG_BYTES).expect("truncate");
+        assert_eq!(fs::metadata(&path).expect("stat").len(), MAX_LOG_BYTES);
+    }
 }

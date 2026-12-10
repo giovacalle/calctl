@@ -4,7 +4,7 @@
 
 - `series_id` identifies the whole series. In `events` output, every occurrence of a recurring event has its own `id`: `<series_id>@<UTC timestamp>`, for example `A1:B2@2026-03-10T14:00:00Z`. A `series_id` can itself contain `@` (invitation UIDs); only a trailing `@<UTC timestamp>` marks an occurrence.
 - The timestamp after `@` is the occurrence's **original** start. An occurrence moved with `--span this` keeps its id, so the suffix no longer matches its `start`. Copy ids from fresh `events` or `get` output; never build them from a `start` value.
-- A bare `series_id` with `--span this` targets the first occurrence. If that occurrence was deleted or detached, the command fails with `invalid_input` ("ambiguous bare series id"); use an occurrence id instead, and confirm which one with the user.
+- A bare `series_id` with `--span this` targets the first occurrence. If that occurrence was deleted or detached, the command fails with `invalid_input` ("ambiguous bare series id"); use an occurrence id instead, and confirm which one with the user. `delete` with a bare `series_id` and `--span this` reports the deleted occurrence id.
 - `add --repeat` returns the first occurrence, whose `id` already carries the `@` suffix.
 
 ## `--span`

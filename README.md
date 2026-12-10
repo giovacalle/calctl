@@ -54,7 +54,13 @@ To run `calctl` from another machine (such as a Linux host) against the daemon o
    - `CALCTL_HOST`: overrides `host` from `config.toml` for the invocation (an empty value is treated as unset).
    - `CALCTL_SSH`: overrides the SSH command (default `ssh`, split on ASCII whitespace, e.g. `CALCTL_SSH="ssh -o BatchMode=yes"`).
 
-When a host is configured, `calctl` forwards commands (other than `daemon`, `--help`, and no-arg invocations) over SSH with every argument POSIX-shell-quoted and returns the remote stdout, stderr, and exit code. If SSH cannot reach the host (exit 255 or spawn failure), `calctl` prints a JSON `host_unreachable` error on stderr and exits with code `20`.
+When a host is configured, `calctl` forwards commands over SSH with every argument POSIX-shell-quoted and returns the remote stdout, stderr, and exit code. These stay local and never use SSH:
+
+- no-arg invocations and top-level flags such as `--help` and `--version`;
+- the `daemon` subcommand;
+- help for a subcommand: `calctl <command> --help`, `calctl <command> -h` and `calctl help [<command>]` print the local binary's help and exit `0`, even when the host is unreachable.
+
+A `-h` or `--help` argument before `--` never reaches SSH unless the command parses with it as an option's value: `--duration --help` is a duration value and is forwarded, while `--title --help` leaves `--title` without a value and reports the `usage` error locally (exit `2`), as does `-h` after an invalid value (`--limit x -h`). Help text inside a value (`--title 'see --help'`) and a `--help` after `--` are forwarded like any other command. If SSH cannot reach the host (exit 255 or spawn failure), `calctl` prints a JSON `host_unreachable` error on stderr and exits with code `20`.
 
 ## Agent skill
 
