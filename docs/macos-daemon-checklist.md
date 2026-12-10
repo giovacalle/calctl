@@ -47,13 +47,14 @@ Manual verification steps for `calctl daemon install`, upgrade grant retention, 
 
 ## 3. Upgrade keeps the Calendar grant
 
-1. Make a harmless source change (or touch a source file) and rebuild:
+1. Record the installed bundle's CDHash and signing leaf:
+   ```sh
+   codesign -dvvv "$HOME/Library/Application Support/calctl/calctl.app" 2>&1 | grep CDHash=
+   codesign -d -r- "$HOME/Library/Application Support/calctl/calctl.app"
+   ```
+2. Make a real, harmless source change (for example the `about` text in `src/main.rs`; touching a file is not enough) and rebuild:
    ```sh
    cargo build --locked
-   ```
-2. Record the current signing leaf:
-   ```sh
-   codesign -d -r- "$HOME/Library/Application Support/calctl/calctl.app"
    ```
 3. Re-run install over SSH:
    ```sh
@@ -62,6 +63,7 @@ Manual verification steps for `calctl daemon install`, upgrade grant retention, 
 4. Confirm:
    - No new Calendar consent prompt appears on screen.
    - The command exits `0` immediately with `"calendar_access": "granted"`.
+   - `codesign -dvvv` shows a different CDHash (the binary really changed).
    - `codesign -d -r-` shows the same `identifier "io.github.giovacalle.calctl" and certificate leaf = H"<sha1>"`.
    - `./target/debug/calctl daemon status` reports `"calendar_access": "granted"`.
    - `./target/debug/calctl calendars` exits `0` and returns the real calendars.
