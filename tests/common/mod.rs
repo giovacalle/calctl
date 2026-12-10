@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod seam2;
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -98,12 +100,20 @@ impl Drop for Daemon {
 }
 
 pub fn raw_request(sock_path: &Path, line: &str) -> Result<Value, String> {
+    raw_request_with_timeout(sock_path, line, Duration::from_secs(2))
+}
+
+pub fn raw_request_with_timeout(
+    sock_path: &Path,
+    line: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
     let mut stream = UnixStream::connect(sock_path).map_err(|e| format!("connect: {e}"))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(timeout))
         .map_err(|e| format!("set_read_timeout: {e}"))?;
     stream
-        .set_write_timeout(Some(Duration::from_secs(2)))
+        .set_write_timeout(Some(timeout))
         .map_err(|e| format!("set_write_timeout: {e}"))?;
 
     stream

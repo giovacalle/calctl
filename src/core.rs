@@ -12,6 +12,8 @@ use crate::store::{
     NewEventTiming, Organizer, StoreError, WriteSpan,
 };
 
+const TEST_CALENDAR_PREFIX: &str = "calctl-test-";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocketKind {
     Read,
@@ -299,6 +301,30 @@ fn parse_event_id(raw_id: &str) -> Result<(&str, Option<Timestamp>), String> {
     }
 }
 
+/// Resolves an event id into `(series_id, occurrence_start)`, falling back to a
+/// bare-id store lookup when `raw_id` contains `@` with a non-empty, non-RFC3339
+/// suffix (such as an invitation UID ending `@example.com`) so real ids containing
+/// `@` remain addressable while malformed occurrence ids still fail with `invalid_input`.
+fn resolve_event_id_or_bare<'a>(
+    raw_id: &'a str,
+    store: &dyn CalendarStore,
+    tz: &TimeZone,
+) -> Result<(&'a str, Option<Timestamp>, Option<EventOccurrence>), StoreError> {
+    match parse_event_id(raw_id) {
+        Ok((series_id, occ_start)) => Ok((series_id, occ_start, None)),
+        Err(parse_err) => {
+            if let Some((prefix, suffix)) = raw_id.rsplit_once('@')
+                && !prefix.is_empty()
+                && !suffix.is_empty()
+                && let Some(occ) = store.get_event(raw_id, None, tz)?
+            {
+                return Ok((raw_id, None, Some(occ)));
+            }
+            Err(StoreError::InvalidInput(parse_err))
+        }
+    }
+}
+
 fn parse_span_param(params: &Map<String, Value>) -> Result<(WriteSpan, &'static str), String> {
     match params.get("span") {
         None | Some(Value::Null) => Ok((WriteSpan::This, "this")),
@@ -319,12 +345,21 @@ fn handle_get(req_id: String, params: &Map<String, Value>, store: &dyn CalendarS
         return Response::err(req_id, "invalid_input", "missing or non-string `id`");
     };
 
-    let (series_id, occurrence_start) = match parse_event_id(raw_id) {
-        Ok(parsed) => parsed,
-        Err(msg) => return Response::err(req_id, "invalid_input", msg),
-    };
-
     let tz = process_timezone();
+    let (series_id, occurrence_start, preloaded) =
+        match resolve_event_id_or_bare(raw_id, store, &tz) {
+            Ok(parsed) => parsed,
+            Err(err) => return store_error_response(req_id, err),
+        };
+
+    if let Some(occ) = preloaded {
+        let rendered = render_event(occ, &tz);
+        return Response::ok(
+            req_id,
+            serde_json::to_value(rendered).expect("EventJson serialization cannot fail"),
+        );
+    }
+
     match store.get_event(series_id, occurrence_start, &tz) {
         Ok(Some(occ)) => {
             let rendered = render_event(occ, &tz);
@@ -423,6 +458,8 @@ fn store_error_response(req_id: String, err: StoreError) -> Response {
     match err {
         StoreError::NotFound(msg) => Response::err(req_id, "not_found", msg),
         StoreError::InvalidInput(msg) => Response::err(req_id, "invalid_input", msg),
+        #[cfg(any(target_os = "macos", test))]
+        StoreError::PermissionDenied(msg) => Response::err(req_id, "permission_denied", msg),
         StoreError::Calendar(msg) => Response::err(req_id, "calendar_error", msg),
     }
 }
@@ -618,9 +655,10 @@ fn handle_update(
     let Some(raw_id) = params.get("id").and_then(Value::as_str) else {
         return Response::err(req_id, "invalid_input", "missing or non-string `id`");
     };
-    let (series_id, occurrence_start) = match parse_event_id(raw_id) {
+    let tz = process_timezone();
+    let (series_id, occurrence_start, _) = match resolve_event_id_or_bare(raw_id, store, &tz) {
         Ok(parsed) => parsed,
-        Err(msg) => return Response::err(req_id, "invalid_input", msg),
+        Err(err) => return store_error_response(req_id, err),
     };
 
     let (span, _) = match parse_span_param(params) {
@@ -812,7 +850,6 @@ fn handle_update(
         }
     }
 
-    let tz = process_timezone();
     match store.update_event(series_id, occurrence_start, changes, span, &tz) {
         Ok(occ) => {
             let rendered = render_event(occ, &tz);
@@ -833,9 +870,10 @@ fn handle_delete(
     let Some(raw_id) = params.get("id").and_then(Value::as_str) else {
         return Response::err(req_id, "invalid_input", "missing or non-string `id`");
     };
-    let (series_id, occurrence_start) = match parse_event_id(raw_id) {
+    let tz = process_timezone();
+    let (series_id, occurrence_start, _) = match resolve_event_id_or_bare(raw_id, store, &tz) {
         Ok(parsed) => parsed,
-        Err(msg) => return Response::err(req_id, "invalid_input", msg),
+        Err(err) => return store_error_response(req_id, err),
     };
 
     let (span, span_str) = match parse_span_param(params) {
@@ -843,7 +881,6 @@ fn handle_delete(
         Err(msg) => return Response::err(req_id, "invalid_input", msg),
     };
 
-    let tz = process_timezone();
     match store.delete_event(series_id, occurrence_start, span, &tz) {
         Ok(()) => Response::ok(
             req_id,
@@ -852,6 +889,73 @@ fn handle_delete(
                 "span": span_str,
             }),
         ),
+        Err(err) => store_error_response(req_id, err),
+    }
+}
+
+/// Hidden write-socket op for creating a temporary `calctl-test-*` calendar in seam-2 tests.
+fn handle_test_calendar_create(
+    req_id: String,
+    params: &Map<String, Value>,
+    store: &dyn CalendarStore,
+) -> Response {
+    let Some(title) = params.get("title").and_then(Value::as_str) else {
+        return Response::err(req_id, "invalid_input", "missing or non-string `title`");
+    };
+    let Some(suffix) = title.strip_prefix(TEST_CALENDAR_PREFIX) else {
+        return Response::err(
+            req_id,
+            "invalid_input",
+            format!("test calendar title must start with `{TEST_CALENDAR_PREFIX}`"),
+        );
+    };
+    if suffix.is_empty() {
+        return Response::err(
+            req_id,
+            "invalid_input",
+            format!("test calendar title must include a suffix after `{TEST_CALENDAR_PREFIX}`"),
+        );
+    }
+
+    match store.create_calendar(title) {
+        Ok(cal) => Response::ok(
+            req_id,
+            serde_json::to_value(cal).expect("Calendar serialization cannot fail"),
+        ),
+        Err(err) => store_error_response(req_id, err),
+    }
+}
+
+/// Hidden write-socket op for deleting a temporary `calctl-test-*` calendar in seam-2 tests.
+fn handle_test_calendar_delete(
+    req_id: String,
+    params: &Map<String, Value>,
+    store: &dyn CalendarStore,
+) -> Response {
+    let Some(id) = params.get("id").and_then(Value::as_str) else {
+        return Response::err(req_id, "invalid_input", "missing or non-string `id`");
+    };
+    if id.is_empty() {
+        return Response::err(req_id, "invalid_input", "`id` must not be empty");
+    }
+
+    let calendars = match store.calendars() {
+        Ok(cals) => cals,
+        Err(err) => return Response::err(req_id, err.code, err.message),
+    };
+    let Some(cal) = calendars.iter().find(|c| c.id == id) else {
+        return Response::err(req_id, "not_found", format!("calendar not found: {id}"));
+    };
+    if !cal.title.starts_with(TEST_CALENDAR_PREFIX) {
+        return Response::err(
+            req_id,
+            "invalid_input",
+            format!("refusing to delete non-test calendar `{}`", cal.title),
+        );
+    }
+
+    match store.delete_calendar(id) {
+        Ok(()) => Response::ok(req_id, json!({ "deleted": id })),
         Err(err) => store_error_response(req_id, err),
     }
 }
@@ -945,10 +1049,15 @@ pub fn handle(
         "add" => "add",
         "update" => "update",
         "delete" => "delete",
+        "test_calendar_create" => "test_calendar_create",
+        "test_calendar_delete" => "test_calendar_delete",
         _ => "invalid",
     };
 
-    if matches!(op, "add" | "update" | "delete") {
+    if matches!(
+        op,
+        "add" | "update" | "delete" | "test_calendar_create" | "test_calendar_delete"
+    ) {
         if socket == SocketKind::Read {
             return (
                 op_label,
@@ -990,6 +1099,8 @@ pub fn handle(
         "add" => handle_add(id, params, store),
         "update" => handle_update(id, params, store),
         "delete" => handle_delete(id, params, store),
+        "test_calendar_create" => handle_test_calendar_create(id, params, store),
+        "test_calendar_delete" => handle_test_calendar_delete(id, params, store),
         other => Response::err(id, "invalid_input", format!("unknown op: {other}")),
     };
 
@@ -1000,6 +1111,7 @@ pub fn handle(
 mod tests {
     use super::*;
     use crate::protocol::exit_code;
+    use crate::store::InMemoryStore;
 
     struct FailingStore;
 
@@ -1027,9 +1139,7 @@ mod tests {
             _calendar_ids: Option<&[String]>,
             _display_tz: &TimeZone,
         ) -> Result<Vec<EventOccurrence>, StoreError> {
-            Err(StoreError::Calendar(
-                "events is not implemented on EventKit yet".into(),
-            ))
+            Err(StoreError::Calendar("simulated events failure".into()))
         }
 
         fn get_event(
@@ -1038,9 +1148,7 @@ mod tests {
             _occurrence_start: Option<Timestamp>,
             _display_tz: &TimeZone,
         ) -> Result<Option<EventOccurrence>, StoreError> {
-            Err(StoreError::Calendar(
-                "get is not implemented on EventKit yet".into(),
-            ))
+            Err(StoreError::Calendar("simulated get failure".into()))
         }
 
         fn create_event(
@@ -1048,9 +1156,7 @@ mod tests {
             _event: NewEvent,
             _display_tz: &TimeZone,
         ) -> Result<EventOccurrence, StoreError> {
-            Err(StoreError::Calendar(
-                "add is not implemented on EventKit yet".into(),
-            ))
+            Err(StoreError::Calendar("simulated create failure".into()))
         }
 
         fn update_event(
@@ -1061,9 +1167,7 @@ mod tests {
             _span: WriteSpan,
             _display_tz: &TimeZone,
         ) -> Result<EventOccurrence, StoreError> {
-            Err(StoreError::Calendar(
-                "update is not implemented on EventKit yet".into(),
-            ))
+            Err(StoreError::Calendar("simulated update failure".into()))
         }
 
         fn delete_event(
@@ -1073,9 +1177,116 @@ mod tests {
             _span: WriteSpan,
             _display_tz: &TimeZone,
         ) -> Result<(), StoreError> {
+            Err(StoreError::Calendar("simulated delete failure".into()))
+        }
+
+        fn create_calendar(&self, _title: &str) -> Result<Calendar, StoreError> {
             Err(StoreError::Calendar(
-                "delete is not implemented on EventKit yet".into(),
+                "simulated create_calendar failure".into(),
             ))
+        }
+
+        fn delete_calendar(&self, _id: &str) -> Result<(), StoreError> {
+            Err(StoreError::Calendar(
+                "simulated delete_calendar failure".into(),
+            ))
+        }
+    }
+
+    struct AtIdStore;
+
+    impl CalendarStore for AtIdStore {
+        fn calendars(&self) -> Result<Vec<Calendar>, ErrorBody> {
+            Ok(vec![])
+        }
+
+        fn calendar_access(&self) -> &'static str {
+            "granted"
+        }
+
+        fn occurrences_in_range(
+            &self,
+            _from: Timestamp,
+            _to: Timestamp,
+            _calendar_ids: Option<&[String]>,
+            _display_tz: &TimeZone,
+        ) -> Result<Vec<EventOccurrence>, StoreError> {
+            Ok(vec![])
+        }
+
+        fn get_event(
+            &self,
+            series_id: &str,
+            occurrence_start: Option<Timestamp>,
+            _display_tz: &TimeZone,
+        ) -> Result<Option<EventOccurrence>, StoreError> {
+            let expected_start: Timestamp = "2030-01-14T08:00:00Z".parse().unwrap();
+            let expected_end: Timestamp = "2030-01-14T09:00:00Z".parse().unwrap();
+            if series_id == "invite-42@google.com"
+                && (occurrence_start.is_none() || occurrence_start == Some(expected_start))
+            {
+                return Ok(Some(EventOccurrence {
+                    series_id: series_id.to_string(),
+                    occurrence_start,
+                    calendar_id: "cal-1".to_string(),
+                    calendar_title: "Home".to_string(),
+                    title: "Invited meeting".to_string(),
+                    start: expected_start,
+                    end: expected_end,
+                    all_day: false,
+                    timezone: Some("UTC".to_string()),
+                    location: None,
+                    notes: None,
+                    url: None,
+                    recurrence: occurrence_start.map(|_| "FREQ=WEEKLY;COUNT=2".to_string()),
+                    alarms: vec![],
+                    attendees: vec![],
+                    organizer: None,
+                    availability: Availability::Busy,
+                }));
+            }
+            Ok(None)
+        }
+
+        fn create_event(
+            &self,
+            _event: NewEvent,
+            _display_tz: &TimeZone,
+        ) -> Result<EventOccurrence, StoreError> {
+            unreachable!()
+        }
+
+        fn update_event(
+            &self,
+            _series_id: &str,
+            _occurrence_start: Option<Timestamp>,
+            _changes: EventChanges,
+            _span: WriteSpan,
+            _display_tz: &TimeZone,
+        ) -> Result<EventOccurrence, StoreError> {
+            unreachable!()
+        }
+
+        fn delete_event(
+            &self,
+            series_id: &str,
+            occurrence_start: Option<Timestamp>,
+            _span: WriteSpan,
+            _display_tz: &TimeZone,
+        ) -> Result<(), StoreError> {
+            if series_id == "invite-42@google.com" && occurrence_start.is_none() {
+                Ok(())
+            } else {
+                Err(StoreError::NotFound(series_id.to_string()))
+            }
+        }
+
+        fn create_calendar(&self, _title: &str) -> Result<Calendar, StoreError> {
+            unreachable!()
+        }
+
+        fn delete_calendar(&self, _id: &str) -> Result<(), StoreError> {
+            unreachable!()
         }
     }
 
@@ -1125,5 +1336,132 @@ mod tests {
         assert_eq!(op, "delete");
         assert!(!resp.ok);
         assert_eq!(resp.error.expect("error body").code, "invalid_input");
+
+        let perm_resp = store_error_response(
+            "6".to_string(),
+            StoreError::PermissionDenied("no access".into()),
+        );
+        assert!(!perm_resp.ok);
+        let perm_err = perm_resp.error.expect("permission error");
+        assert_eq!(perm_err.code, "permission_denied");
+        assert_eq!(exit_code(&perm_err.code), 11);
+    }
+
+    #[test]
+    fn test_calendar_ops_enforce_prefix_and_write_socket() {
+        let store = InMemoryStore::seeded();
+
+        // Read socket rejects both hidden ops with invalid_input.
+        for (expected_op, req) in [
+            (
+                "test_calendar_create",
+                r#"{"v":1,"id":"1","op":"test_calendar_create","params":{"title":"calctl-test-abc"}}"#,
+            ),
+            (
+                "test_calendar_delete",
+                r#"{"v":1,"id":"2","op":"test_calendar_delete","params":{"id":"cal-home"}}"#,
+            ),
+        ] {
+            let (op, resp) = handle(req.as_bytes(), &store, SocketKind::Read);
+            assert_eq!(op, expected_op);
+            assert!(!resp.ok);
+            assert_eq!(resp.error.expect("error").code, "invalid_input");
+        }
+
+        // Non-prefixed or bare prefix title rejected.
+        for bad_title in ["Personal", "calctl-test-", ""] {
+            let params = json!({ "title": bad_title });
+            let resp =
+                handle_test_calendar_create("3".to_string(), params.as_object().unwrap(), &store);
+            assert!(!resp.ok, "expected rejection for {bad_title:?}");
+            assert_eq!(resp.error.expect("error").code, "invalid_input");
+        }
+
+        // Deleting a real calendar (cal-home) is rejected and leaves it intact.
+        let del_home = json!({ "id": "cal-home" });
+        let resp =
+            handle_test_calendar_delete("4".to_string(), del_home.as_object().unwrap(), &store);
+        assert!(!resp.ok);
+        assert_eq!(resp.error.expect("error").code, "invalid_input");
+        assert!(
+            store
+                .calendars()
+                .unwrap()
+                .iter()
+                .any(|c| c.id == "cal-home")
+        );
+
+        // Deleting an unknown id returns not_found.
+        let del_unknown = json!({ "id": "no-such-cal" });
+        let resp =
+            handle_test_calendar_delete("5".to_string(), del_unknown.as_object().unwrap(), &store);
+        assert!(!resp.ok);
+        assert_eq!(resp.error.expect("error").code, "not_found");
+
+        // Creating and deleting a valid calctl-test-* calendar succeeds.
+        let create_params = json!({ "title": "calctl-test-unit1" });
+        let created = handle_test_calendar_create(
+            "6".to_string(),
+            create_params.as_object().unwrap(),
+            &store,
+        );
+        assert!(created.ok, "create failed: {created:?}");
+        let cal_id = created.result.unwrap()["id"].as_str().unwrap().to_string();
+        assert!(store.calendars().unwrap().iter().any(|c| c.id == cal_id));
+
+        let del_params = json!({ "id": cal_id });
+        let deleted =
+            handle_test_calendar_delete("7".to_string(), del_params.as_object().unwrap(), &store);
+        assert!(deleted.ok, "delete failed: {deleted:?}");
+        assert!(!store.calendars().unwrap().iter().any(|c| c.id == cal_id));
+    }
+
+    #[test]
+    fn event_id_containing_at_sign_works_bare_and_with_occurrence_suffix() {
+        let store = AtIdStore;
+
+        // With occurrence suffix: splits on last `@`.
+        let (_, resp_occ) = handle(
+            br#"{"v":1,"id":"1","op":"get","params":{"id":"invite-42@google.com@2030-01-14T08:00:00Z"}}"#,
+            &store,
+            SocketKind::Read,
+        );
+        assert!(resp_occ.ok, "expected ok, got: {resp_occ:?}");
+        let res_occ = resp_occ.result.unwrap();
+        assert_eq!(res_occ["series_id"], "invite-42@google.com");
+        assert_eq!(res_occ["id"], "invite-42@google.com@2030-01-14T08:00:00Z");
+
+        // Bare id containing `@`: falls back to bare lookup when event exists.
+        let (_, resp_bare) = handle(
+            br#"{"v":1,"id":"2","op":"get","params":{"id":"invite-42@google.com"}}"#,
+            &store,
+            SocketKind::Read,
+        );
+        assert!(resp_bare.ok, "expected ok, got: {resp_bare:?}");
+        let res_bare = resp_bare.result.unwrap();
+        assert_eq!(res_bare["series_id"], "invite-42@google.com");
+        assert_eq!(res_bare["id"], "invite-42@google.com");
+
+        // Bare id containing `@` also works for delete.
+        let del_params = json!({ "id": "invite-42@google.com" });
+        let resp_del = handle_delete("3".to_string(), del_params.as_object().unwrap(), &store);
+        assert!(resp_del.ok, "expected ok delete, got: {resp_del:?}");
+
+        // Malformed occurrence ids that do not exist remain invalid_input.
+        for bad in [
+            "evt-standup@not-a-timestamp",
+            "evt-standup@2030-01-14",
+            "evt-standup@",
+            "@2030-01-14T08:00:00Z",
+        ] {
+            let req = json!({"v": 1, "id": "4", "op": "get", "params": {"id": bad}});
+            let (_, resp) = handle(req.to_string().as_bytes(), &store, SocketKind::Read);
+            assert!(!resp.ok, "expected error for {bad}");
+            assert_eq!(
+                resp.error.expect("error").code,
+                "invalid_input",
+                "expected invalid_input for {bad}"
+            );
+        }
     }
 }
