@@ -1800,6 +1800,22 @@ impl CalendarStore for EventKitStore {
                             display_tz,
                         )?;
 
+                        // Snapshot the expected RRULE string and an unattached copy BEFORE
+                        // attaching `tail_ek_rule` to `target`: EventKit mutates an attached
+                        // `EKRecurrenceRule`'s `recurrenceEnd` in place during a `FutureEvents`
+                        // split (subtracting prior occurrences a second time).
+                        let post_save_fixup = match &tail_ek_rule {
+                            Some(ek_rule) => {
+                                let expected_all_day =
+                                    matches!(new_sched, EkSchedule::AllDay { .. });
+                                let expected_str =
+                                    ek_rule_to_rrule_string(ek_rule, expected_all_day, display_tz);
+                                let fresh_copy = clone_ek_rule_with(ek_rule, None, None)?;
+                                Some((expected_str, fresh_copy))
+                            }
+                            None => None,
+                        };
+
                         write_ek_schedule(&target, &new_sched, display_tz)?;
                         apply_ek_field_changes(&target, target_cal.as_deref(), &changes)?;
                         if let Some(ref ek_rule) = tail_ek_rule {
@@ -1819,13 +1835,7 @@ impl CalendarStore for EventKitStore {
 
                         // Verify the split tail carries the expected recurrence rule (e.g.
                         // remaining COUNT); if EventKit rewrote it during the split, fix it up.
-                        if let Some(ref expected_ek_rule) = tail_ek_rule {
-                            let expected_all_day = matches!(new_sched, EkSchedule::AllDay { .. });
-                            let expected_str = ek_rule_to_rrule_string(
-                                expected_ek_rule,
-                                expected_all_day,
-                                display_tz,
-                            );
+                        if let Some((expected_str, fresh_expected_rule)) = post_save_fixup {
                             let fresh = unsafe { EKEventStore::new() };
                             let ns_new_id = NSString::from_str(&new_series_id);
                             if let Some(new_master) =
@@ -1839,7 +1849,7 @@ impl CalendarStore for EventKitStore {
                                         })
                                     });
                                 if expected_str.is_some() && actual_str != expected_str {
-                                    set_ek_recurrence_rule(&new_master, Some(expected_ek_rule));
+                                    set_ek_recurrence_rule(&new_master, Some(&fresh_expected_rule));
                                     unsafe {
                                         fresh.saveEvent_span_commit_error(
                                             &new_master,
