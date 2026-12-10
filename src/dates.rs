@@ -3,7 +3,7 @@ use std::str::FromStr;
 use jiff::civil::{Date, DateTime};
 use jiff::fmt::temporal::DateTimePrinter;
 use jiff::tz::TimeZone;
-use jiff::{Span, Timestamp};
+use jiff::{SignedDuration, Span, Timestamp};
 
 /// Returns the process timezone, honouring `TZ`.
 pub fn process_timezone() -> TimeZone {
@@ -131,10 +131,28 @@ pub fn parse_date_input(
     Err(format!("invalid date `{input}`"))
 }
 
+/// Parses a positive duration in jiff friendly form (`30m`, `1h30m`) or
+/// ISO-8601 form (`PT1H`). Rejects zero, negative, sub-second, or malformed values.
+pub fn parse_duration(input: &str) -> Result<SignedDuration, String> {
+    if input.is_empty() {
+        return Err("empty duration value".to_string());
+    }
+    let dur =
+        SignedDuration::from_str(input).map_err(|e| format!("invalid duration `{input}`: {e}"))?;
+    if dur <= SignedDuration::ZERO {
+        return Err(format!("duration must be positive: `{input}`"));
+    }
+    if dur.subsec_nanos() != 0 {
+        return Err(format!(
+            "duration must be a whole number of seconds: `{input}`"
+        ));
+    }
+    Ok(dur)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jiff::SignedDuration;
 
     fn tz(name: &str) -> TimeZone {
         TimeZone::get(name).expect("valid IANA timezone")
@@ -230,18 +248,29 @@ mod tests {
     }
 
     #[test]
-    fn jiff_signed_duration_supports_friendly_and_iso() {
+    fn parse_duration_accepts_friendly_and_iso_and_rejects_invalid() {
         assert_eq!(
-            SignedDuration::from_str("30m").unwrap(),
+            parse_duration("30m").unwrap(),
             SignedDuration::from_mins(30)
         );
         assert_eq!(
-            SignedDuration::from_str("1h30m").unwrap(),
+            parse_duration("1h30m").unwrap(),
             SignedDuration::from_mins(90)
         );
         assert_eq!(
-            SignedDuration::from_str("PT1H").unwrap(),
+            parse_duration("PT1H").unwrap(),
             SignedDuration::from_hours(1)
         );
+        assert_eq!(
+            parse_duration("1.5h").unwrap(),
+            SignedDuration::from_mins(90)
+        );
+
+        for bad in ["", "abc", "0m", "0s", "-30m", "-PT1H", "500ms"] {
+            assert!(
+                parse_duration(bad).is_err(),
+                "expected error for duration `{bad}`"
+            );
+        }
     }
 }

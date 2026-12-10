@@ -17,7 +17,9 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand, error::ErrorKind};
 use serde_json::{Value, json};
 
-use crate::dates::{format_timestamp_in_tz, parse_date_input, process_timezone, today_in};
+use crate::dates::{
+    format_timestamp_in_tz, parse_date_input, parse_duration, process_timezone, today_in,
+};
 use crate::protocol::{ErrorBody, ErrorEnvelope, exit_code};
 use crate::store::InMemoryStore;
 
@@ -62,6 +64,24 @@ enum Command {
     Get {
         /// Event id or occurrence id (<seriesId>@<UTC start>)
         id: String,
+    },
+    /// Find free time slots in a date range
+    Free {
+        /// Range start
+        #[arg(long)]
+        from: String,
+        /// Range end
+        #[arg(long)]
+        to: String,
+        /// Minimum slot duration (e.g. 30m, 1h30m, PT1H)
+        #[arg(long, allow_hyphen_values = true)]
+        duration: String,
+        /// Filter by calendar id or title (repeatable)
+        #[arg(long = "calendar")]
+        calendars: Vec<String>,
+        /// Treat all-day events as busy
+        #[arg(long)]
+        all_day_blocks: bool,
     },
     /// Manage the local daemon
     Daemon {
@@ -167,6 +187,23 @@ fn print_human_events(value: &Value) {
     print_table(&["START", "END", "CALENDAR", "TITLE", "ID"], &rows);
 }
 
+fn print_human_free(value: &Value) {
+    let rows: Vec<Vec<String>> = value
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|slot| {
+                    vec![
+                        slot["start"].as_str().unwrap_or("").to_string(),
+                        slot["end"].as_str().unwrap_or("").to_string(),
+                    ]
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    print_table(&["START", "END"], &rows);
+}
+
 fn print_error(error: ErrorBody) -> ExitCode {
     let code = exit_code(&error.code);
     let envelope = ErrorEnvelope { error };
@@ -174,6 +211,27 @@ fn print_error(error: ErrorBody) -> ExitCode {
     let mut err = io::stderr().lock();
     let _ = writeln!(err, "{line}");
     ExitCode::from(code)
+}
+
+fn parse_cli_range(
+    from_raw: &str,
+    to_raw: &str,
+    tz: &jiff::tz::TimeZone,
+) -> Result<(jiff::Timestamp, jiff::Timestamp), ErrorBody> {
+    let today = today_in(tz);
+    let from_ts = parse_date_input(from_raw, tz, today, false)
+        .map_err(|e| ErrorBody::new("invalid_input", e))?;
+    let to_ts = parse_date_input(to_raw, tz, today, true)
+        .map_err(|e| ErrorBody::new("invalid_input", e))?;
+
+    if from_ts >= to_ts {
+        return Err(ErrorBody::new(
+            "invalid_input",
+            "invalid range: `--from` must be before `--to`",
+        ));
+    }
+
+    Ok((from_ts, to_ts))
 }
 
 fn run(command: Command) -> Result<Option<Value>, ErrorBody> {
@@ -218,21 +276,9 @@ fn run(command: Command) -> Result<Option<Value>, ErrorBody> {
             }
 
             let tz = process_timezone();
-            let today = today_in(&tz);
             let from_raw = from.as_deref().unwrap_or("today");
             let to_raw = to.as_deref().unwrap_or("+7d");
-
-            let from_ts = parse_date_input(from_raw, &tz, today, false)
-                .map_err(|e| ErrorBody::new("invalid_input", e))?;
-            let to_ts = parse_date_input(to_raw, &tz, today, true)
-                .map_err(|e| ErrorBody::new("invalid_input", e))?;
-
-            if from_ts >= to_ts {
-                return Err(ErrorBody::new(
-                    "invalid_input",
-                    "invalid range: `--from` must be before `--to`",
-                ));
-            }
+            let (from_ts, to_ts) = parse_cli_range(from_raw, to_raw, &tz)?;
 
             let params = json!({
                 "from": format_timestamp_in_tz(from_ts, &tz),
@@ -244,6 +290,26 @@ fn run(command: Command) -> Result<Option<Value>, ErrorBody> {
             client::send_read("events", params).map(Some)
         }
         Command::Get { id } => client::send_read("get", json!({ "id": id })).map(Some),
+        Command::Free {
+            from,
+            to,
+            duration,
+            calendars,
+            all_day_blocks,
+        } => {
+            let tz = process_timezone();
+            let (from_ts, to_ts) = parse_cli_range(&from, &to, &tz)?;
+            let dur = parse_duration(&duration).map_err(|e| ErrorBody::new("invalid_input", e))?;
+
+            let params = json!({
+                "from": format_timestamp_in_tz(from_ts, &tz),
+                "to": format_timestamp_in_tz(to_ts, &tz),
+                "duration_seconds": dur.as_secs(),
+                "calendars": calendars,
+                "all_day_blocks": all_day_blocks,
+            });
+            client::send_read("free", params).map(Some)
+        }
         Command::Daemon {
             command: DaemonCommand::Serve { socket_dir },
         } => {
@@ -285,6 +351,7 @@ fn main() -> ExitCode {
     let human_kind = match &cli.command {
         Command::Calendars => Some("calendars"),
         Command::Events { .. } => Some("events"),
+        Command::Free { .. } => Some("free"),
         _ => None,
     };
 
@@ -294,6 +361,7 @@ fn main() -> ExitCode {
                 match human_kind {
                     Some("calendars") => print_human_calendars(&value),
                     Some("events") => print_human_events(&value),
+                    Some("free") => print_human_free(&value),
                     _ => print_json(&value),
                 }
             } else {

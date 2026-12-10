@@ -1,4 +1,5 @@
 use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -81,63 +82,125 @@ fn resolve_calendar_ids(
     Ok(resolved)
 }
 
-fn handle_events(
-    req_id: String,
+#[derive(Debug, Serialize)]
+struct FreeSlotJson {
+    start: String,
+    end: String,
+}
+
+fn parse_range_params(params: &Map<String, Value>) -> Result<(Timestamp, Timestamp), String> {
+    let from_str = params
+        .get("from")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing or non-string `from`".to_string())?;
+    let to_str = params
+        .get("to")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing or non-string `to`".to_string())?;
+
+    let from = parse_rfc3339(from_str).map_err(|e| format!("invalid `from`: {e}"))?;
+    let to = parse_rfc3339(to_str).map_err(|e| format!("invalid `to`: {e}"))?;
+    if from >= to {
+        return Err("invalid range: `from` must be before `to`".to_string());
+    }
+    Ok((from, to))
+}
+
+fn parse_calendar_filter(
     params: &Map<String, Value>,
     store: &dyn CalendarStore,
-) -> Response {
-    let Some(from_str) = params.get("from").and_then(Value::as_str) else {
-        return Response::err(req_id, "invalid_input", "missing or non-string `from`");
-    };
-    let Some(to_str) = params.get("to").and_then(Value::as_str) else {
-        return Response::err(req_id, "invalid_input", "missing or non-string `to`");
-    };
-
-    let from = match parse_rfc3339(from_str) {
-        Ok(ts) => ts,
-        Err(e) => return Response::err(req_id, "invalid_input", format!("invalid `from`: {e}")),
-    };
-    let to = match parse_rfc3339(to_str) {
-        Ok(ts) => ts,
-        Err(e) => return Response::err(req_id, "invalid_input", format!("invalid `to`: {e}")),
-    };
-    if from >= to {
-        return Response::err(
-            req_id,
-            "invalid_input",
-            "invalid range: `from` must be before `to`",
-        );
-    }
-
-    let requested_calendars: Vec<String> = match params.get("calendars") {
+) -> Result<Option<Vec<String>>, (&'static str, String)> {
+    let requested: Vec<String> = match params.get("calendars") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(arr)) => {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
                 let Some(s) = item.as_str() else {
-                    return Response::err(
-                        req_id,
+                    return Err((
                         "invalid_input",
-                        "`calendars` entries must be strings",
-                    );
+                        "`calendars` entries must be strings".to_string(),
+                    ));
                 };
                 out.push(s.to_string());
             }
             out
         }
         Some(_) => {
-            return Response::err(req_id, "invalid_input", "`calendars` must be an array");
+            return Err(("invalid_input", "`calendars` must be an array".to_string()));
         }
     };
 
-    let calendar_ids = if requested_calendars.is_empty() {
-        None
-    } else {
-        let all_calendars = store.calendars();
-        match resolve_calendar_ids(&requested_calendars, &all_calendars) {
-            Ok(ids) => Some(ids),
-            Err(msg) => return Response::err(req_id, "not_found", msg),
+    if requested.is_empty() {
+        return Ok(None);
+    }
+    let all_calendars = store.calendars();
+    resolve_calendar_ids(&requested, &all_calendars)
+        .map(Some)
+        .map_err(|msg| ("not_found", msg))
+}
+
+fn compute_free_slots(
+    from: Timestamp,
+    to: Timestamp,
+    min_duration: SignedDuration,
+    all_day_blocks: bool,
+    occs: &[EventOccurrence],
+) -> Vec<(Timestamp, Timestamp)> {
+    let mut busy: Vec<(Timestamp, Timestamp)> = occs
+        .iter()
+        .filter(|occ| occ.availability != Availability::Free)
+        .filter(|occ| all_day_blocks || !occ.all_day)
+        .filter_map(|occ| {
+            let start = occ.start.max(from);
+            let end = occ.end.min(to);
+            (start < end).then_some((start, end))
+        })
+        .collect();
+
+    busy.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut merged: Vec<(Timestamp, Timestamp)> = Vec::with_capacity(busy.len());
+    for (start, end) in busy {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            if end > last.1 {
+                last.1 = end;
+            }
+        } else {
+            merged.push((start, end));
         }
+    }
+
+    let mut slots = Vec::new();
+    let mut cursor = from;
+    for (busy_start, busy_end) in merged {
+        if busy_start > cursor && busy_start.duration_since(cursor) >= min_duration {
+            slots.push((cursor, busy_start));
+        }
+        if busy_end > cursor {
+            cursor = busy_end;
+        }
+    }
+    if to > cursor && to.duration_since(cursor) >= min_duration {
+        slots.push((cursor, to));
+    }
+    slots
+}
+
+fn handle_events(
+    req_id: String,
+    params: &Map<String, Value>,
+    store: &dyn CalendarStore,
+) -> Response {
+    let (from, to) = match parse_range_params(params) {
+        Ok(range) => range,
+        Err(msg) => return Response::err(req_id, "invalid_input", msg),
+    };
+
+    let calendar_ids = match parse_calendar_filter(params, store) {
+        Ok(ids) => ids,
+        Err((code, msg)) => return Response::err(req_id, code, msg),
     };
 
     let search_lower: Option<String> = match params.get("search") {
@@ -244,6 +307,62 @@ fn handle_get(req_id: String, params: &Map<String, Value>, store: &dyn CalendarS
     }
 }
 
+fn handle_free(req_id: String, params: &Map<String, Value>, store: &dyn CalendarStore) -> Response {
+    let (from, to) = match parse_range_params(params) {
+        Ok(range) => range,
+        Err(msg) => return Response::err(req_id, "invalid_input", msg),
+    };
+
+    let min_duration = match params.get("duration_seconds") {
+        Some(v) => match v.as_i64() {
+            Some(secs) if secs > 0 => SignedDuration::from_secs(secs),
+            _ => {
+                return Response::err(
+                    req_id,
+                    "invalid_input",
+                    "`duration_seconds` must be a positive integer",
+                );
+            }
+        },
+        None => {
+            return Response::err(req_id, "invalid_input", "missing `duration_seconds`");
+        }
+    };
+
+    let all_day_blocks = match params.get("all_day_blocks") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Response::err(
+                req_id,
+                "invalid_input",
+                "`all_day_blocks` must be a boolean",
+            );
+        }
+    };
+
+    let calendar_ids = match parse_calendar_filter(params, store) {
+        Ok(ids) => ids,
+        Err((code, msg)) => return Response::err(req_id, code, msg),
+    };
+
+    let tz = process_timezone();
+    let occs = store.occurrences_in_range(from, to, calendar_ids.as_deref(), &tz);
+    let slots: Vec<FreeSlotJson> =
+        compute_free_slots(from, to, min_duration, all_day_blocks, &occs)
+            .into_iter()
+            .map(|(start, end)| FreeSlotJson {
+                start: format_timestamp_in_tz(start, &tz),
+                end: format_timestamp_in_tz(end, &tz),
+            })
+            .collect();
+
+    Response::ok(
+        req_id,
+        serde_json::to_value(slots).expect("FreeSlotJson serialization cannot fail"),
+    )
+}
+
 pub fn handle(line: &[u8], store: &dyn CalendarStore) -> Response {
     let val: Value = match serde_json::from_slice(line) {
         Ok(val) => val,
@@ -309,6 +428,7 @@ pub fn handle(line: &[u8], store: &dyn CalendarStore) -> Response {
         ),
         "events" => handle_events(id, params, store),
         "get" => handle_get(id, params, store),
+        "free" => handle_free(id, params, store),
         other => Response::err(id, "invalid_input", format!("unknown op: {other}")),
     }
 }
