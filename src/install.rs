@@ -824,6 +824,7 @@ pub fn status() -> Result<Value, ErrorBody> {
         return Ok(json!({
             "agent_loaded": false,
             "calendar_access": "unknown",
+            "writes_enabled": Value::Null,
             "daemon_version": Value::Null,
         }));
     }
@@ -835,15 +836,18 @@ pub fn status() -> Result<Value, ErrorBody> {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
             let version = val.get("daemon").and_then(Value::as_str);
+            let writes = val.get("writes_enabled").and_then(Value::as_bool);
             Ok(json!({
                 "agent_loaded": true,
                 "calendar_access": access,
+                "writes_enabled": writes,
                 "daemon_version": version,
             }))
         }
         Err(_) => Ok(json!({
             "agent_loaded": true,
             "calendar_access": "unknown",
+            "writes_enabled": Value::Null,
             "daemon_version": Value::Null,
         })),
     }
