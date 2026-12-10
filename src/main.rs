@@ -120,6 +120,55 @@ enum Command {
         #[arg(long)]
         repeat: Option<String>,
     },
+    /// Update an existing event or occurrence
+    Update {
+        /// Event id or occurrence id (<seriesId>@<UTC start>)
+        id: String,
+        /// Target calendar id or title
+        #[arg(long)]
+        calendar: Option<String>,
+        /// Event title
+        #[arg(long)]
+        title: Option<String>,
+        /// Event start
+        #[arg(long)]
+        start: Option<String>,
+        /// Event end
+        #[arg(long, conflicts_with = "duration")]
+        end: Option<String>,
+        /// Event duration (e.g. 30m, 1h, PT1H)
+        #[arg(long, conflicts_with = "end", allow_hyphen_values = true)]
+        duration: Option<String>,
+        /// Set or clear all-day mode
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        all_day: Option<bool>,
+        /// Event location (empty string clears)
+        #[arg(long)]
+        location: Option<String>,
+        /// Event notes (empty string clears)
+        #[arg(long)]
+        notes: Option<String>,
+        /// Event URL (empty string clears)
+        #[arg(long)]
+        url: Option<String>,
+        /// Replace alarms in minutes before start (repeatable)
+        #[arg(long = "alarm", allow_hyphen_values = true)]
+        alarms: Option<Vec<i64>>,
+        /// Recurrence rule (RRULE without `RRULE:` prefix)
+        #[arg(long)]
+        repeat: Option<String>,
+        /// Span for recurring events: this, future, or all
+        #[arg(long, default_value = "this")]
+        span: String,
+    },
+    /// Delete an event or occurrence
+    Delete {
+        /// Event id or occurrence id (<seriesId>@<UTC start>)
+        id: String,
+        /// Span for recurring events: this, future, or all
+        #[arg(long, default_value = "this")]
+        span: String,
+    },
     /// Manage the local daemon
     Daemon {
         #[command(subcommand)]
@@ -430,6 +479,96 @@ fn run(command: Command) -> Result<Option<Value>, ErrorBody> {
                 "repeat": repeat,
             });
             client::send_write("add", params).map(Some)
+        }
+        Command::Update {
+            id,
+            calendar,
+            title,
+            start,
+            end,
+            duration,
+            all_day,
+            location,
+            notes,
+            url,
+            alarms,
+            repeat,
+            span,
+        } => {
+            let tz = process_timezone();
+            let today = today_in(&tz);
+            let mut changes = serde_json::Map::new();
+
+            if let Some(cal) = calendar {
+                changes.insert("calendar".to_string(), json!(cal));
+            }
+            if let Some(t) = title {
+                changes.insert("title".to_string(), json!(t));
+            }
+            if let Some(ad) = all_day {
+                changes.insert("all_day".to_string(), json!(ad));
+            }
+
+            if all_day == Some(true) {
+                if duration.is_some() {
+                    return Err(ErrorBody::new(
+                        "invalid_input",
+                        "`--duration` cannot be used with `--all-day`",
+                    ));
+                }
+                if let Some(raw_start) = start {
+                    let d = parse_civil_date(&raw_start, today)
+                        .map_err(|e| ErrorBody::new("invalid_input", e))?;
+                    changes.insert("start_date".to_string(), json!(d.to_string()));
+                }
+                if let Some(raw_end) = end {
+                    let d = parse_civil_date(&raw_end, today)
+                        .map_err(|e| ErrorBody::new("invalid_input", e))?;
+                    changes.insert("end_date".to_string(), json!(d.to_string()));
+                }
+            } else {
+                if let Some(raw_start) = start {
+                    let ts = parse_date_input(&raw_start, &tz, today, false)
+                        .map_err(|e| ErrorBody::new("invalid_input", e))?;
+                    changes.insert("start".to_string(), json!(format_timestamp_in_tz(ts, &tz)));
+                }
+                if let Some(raw_end) = end {
+                    let ts = parse_date_input(&raw_end, &tz, today, false)
+                        .map_err(|e| ErrorBody::new("invalid_input", e))?;
+                    changes.insert("end".to_string(), json!(format_timestamp_in_tz(ts, &tz)));
+                }
+                if let Some(raw_dur) = duration {
+                    let dur =
+                        parse_duration(&raw_dur).map_err(|e| ErrorBody::new("invalid_input", e))?;
+                    changes.insert("duration_seconds".to_string(), json!(dur.as_secs()));
+                }
+            }
+
+            if let Some(loc) = location {
+                changes.insert("location".to_string(), json!(loc));
+            }
+            if let Some(n) = notes {
+                changes.insert("notes".to_string(), json!(n));
+            }
+            if let Some(u) = url {
+                changes.insert("url".to_string(), json!(u));
+            }
+            if let Some(a) = alarms {
+                changes.insert("alarms".to_string(), json!(a));
+            }
+            if let Some(r) = repeat {
+                changes.insert("repeat".to_string(), json!(r));
+            }
+
+            let params = json!({
+                "id": id,
+                "span": span,
+                "changes": Value::Object(changes),
+            });
+            client::send_write("update", params).map(Some)
+        }
+        Command::Delete { id, span } => {
+            client::send_write("delete", json!({ "id": id, "span": span })).map(Some)
         }
         Command::Daemon {
             command: DaemonCommand::Serve { socket_dir },

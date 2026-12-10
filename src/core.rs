@@ -8,8 +8,8 @@ use crate::dates::{format_timestamp_in_tz, parse_iso_date, parse_rfc3339, proces
 use crate::protocol::{PROTOCOL_VERSION, Response};
 use crate::rrule::RRule;
 use crate::store::{
-    Attendee, Availability, Calendar, CalendarStore, EventOccurrence, NewEvent, NewEventTiming,
-    Organizer, StoreError,
+    Attendee, Availability, Calendar, CalendarStore, EventChanges, EventOccurrence, NewEvent,
+    NewEventTiming, Organizer, StoreError, WriteSpan,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,35 +274,48 @@ fn handle_events(
     )
 }
 
+fn parse_event_id(raw_id: &str) -> Result<(&str, Option<Timestamp>), String> {
+    if raw_id.is_empty() {
+        return Err("`id` must not be empty".to_string());
+    }
+    match raw_id.rsplit_once('@') {
+        Some((prefix, suffix)) => {
+            if prefix.is_empty() {
+                return Err(format!(
+                    "malformed occurrence id `{raw_id}`: missing series id"
+                ));
+            }
+            let ts = parse_rfc3339(suffix)
+                .map_err(|e| format!("malformed occurrence id `{raw_id}`: {e}"))?;
+            Ok((prefix, Some(ts)))
+        }
+        None => Ok((raw_id, None)),
+    }
+}
+
+fn parse_span_param(params: &Map<String, Value>) -> Result<(WriteSpan, &'static str), String> {
+    match params.get("span") {
+        None | Some(Value::Null) => Ok((WriteSpan::This, "this")),
+        Some(Value::String(s)) => match s.as_str() {
+            "this" => Ok((WriteSpan::This, "this")),
+            "future" => Ok((WriteSpan::Future, "future")),
+            "all" => Ok((WriteSpan::All, "all")),
+            other => Err(format!(
+                "invalid span `{other}` (expected `this`, `future`, or `all`)"
+            )),
+        },
+        Some(_) => Err("`span` must be a string (`this`, `future`, or `all`)".to_string()),
+    }
+}
+
 fn handle_get(req_id: String, params: &Map<String, Value>, store: &dyn CalendarStore) -> Response {
     let Some(raw_id) = params.get("id").and_then(Value::as_str) else {
         return Response::err(req_id, "invalid_input", "missing or non-string `id`");
     };
-    if raw_id.is_empty() {
-        return Response::err(req_id, "invalid_input", "`id` must not be empty");
-    }
 
-    let (series_id, occurrence_start) = match raw_id.rsplit_once('@') {
-        Some((prefix, suffix)) => {
-            if prefix.is_empty() {
-                return Response::err(
-                    req_id,
-                    "invalid_input",
-                    format!("malformed occurrence id `{raw_id}`: missing series id"),
-                );
-            }
-            match parse_rfc3339(suffix) {
-                Ok(ts) => (prefix, Some(ts)),
-                Err(e) => {
-                    return Response::err(
-                        req_id,
-                        "invalid_input",
-                        format!("malformed occurrence id `{raw_id}`: {e}"),
-                    );
-                }
-            }
-        }
-        None => (raw_id, None),
+    let (series_id, occurrence_start) = match parse_event_id(raw_id) {
+        Ok(parsed) => parsed,
+        Err(msg) => return Response::err(req_id, "invalid_input", msg),
     };
 
     let tz = process_timezone();
@@ -570,6 +583,262 @@ fn handle_add(req_id: String, params: &Map<String, Value>, store: &dyn CalendarS
     }
 }
 
+fn parse_clearable_string(
+    changes: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<Option<String>>, String> {
+    match changes.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(s)) if s.is_empty() => Ok(Some(None)),
+        Some(Value::String(s)) => Ok(Some(Some(s.clone()))),
+        Some(_) => Err(format!("`changes.{key}` must be a string or null")),
+    }
+}
+
+fn handle_update(
+    req_id: String,
+    params: &Map<String, Value>,
+    store: &dyn CalendarStore,
+) -> Response {
+    let Some(raw_id) = params.get("id").and_then(Value::as_str) else {
+        return Response::err(req_id, "invalid_input", "missing or non-string `id`");
+    };
+    let (series_id, occurrence_start) = match parse_event_id(raw_id) {
+        Ok(parsed) => parsed,
+        Err(msg) => return Response::err(req_id, "invalid_input", msg),
+    };
+
+    let (span, _) = match parse_span_param(params) {
+        Ok(parsed) => parsed,
+        Err(msg) => return Response::err(req_id, "invalid_input", msg),
+    };
+
+    let empty_changes = Map::new();
+    let raw_changes = match params.get("changes") {
+        None => &empty_changes,
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Response::err(req_id, "invalid_input", "`changes` must be a JSON object");
+        }
+    };
+
+    let mut changes = EventChanges::default();
+
+    if let Some(cal_val) = raw_changes.get("calendar") {
+        let Some(cal_query) = cal_val.as_str() else {
+            return Response::err(
+                req_id,
+                "invalid_input",
+                "`changes.calendar` must be a string",
+            );
+        };
+        let calendars = store.calendars();
+        let cal = match resolve_single_calendar(cal_query, &calendars) {
+            Ok(c) => c,
+            Err((code, msg)) => return Response::err(req_id, code, msg),
+        };
+        if !cal.writable {
+            return Response::err(
+                req_id,
+                "invalid_input",
+                format!("calendar `{}` is read-only", cal.title),
+            );
+        }
+        changes.calendar_id = Some(cal.id.clone());
+    }
+
+    if let Some(title_val) = raw_changes.get("title") {
+        let Some(title) = title_val.as_str() else {
+            return Response::err(req_id, "invalid_input", "`changes.title` must be a string");
+        };
+        changes.title = Some(title.to_string());
+    }
+
+    if let Some(all_day_val) = raw_changes.get("all_day") {
+        let Some(b) = all_day_val.as_bool() else {
+            return Response::err(
+                req_id,
+                "invalid_input",
+                "`changes.all_day` must be a boolean",
+            );
+        };
+        changes.all_day = Some(b);
+    }
+
+    if let Some(start_val) = raw_changes.get("start") {
+        let Some(s) = start_val.as_str() else {
+            return Response::err(req_id, "invalid_input", "`changes.start` must be a string");
+        };
+        match parse_rfc3339(s) {
+            Ok(ts) => changes.start = Some(ts),
+            Err(e) => {
+                return Response::err(req_id, "invalid_input", format!("invalid `start`: {e}"));
+            }
+        }
+    }
+
+    if let Some(end_val) = raw_changes.get("end") {
+        let Some(s) = end_val.as_str() else {
+            return Response::err(req_id, "invalid_input", "`changes.end` must be a string");
+        };
+        match parse_rfc3339(s) {
+            Ok(ts) => changes.end = Some(ts),
+            Err(e) => {
+                return Response::err(req_id, "invalid_input", format!("invalid `end`: {e}"));
+            }
+        }
+    }
+
+    if let Some(dur_val) = raw_changes.get("duration_seconds") {
+        match dur_val.as_i64() {
+            Some(secs) if secs > 0 => changes.duration = Some(SignedDuration::from_secs(secs)),
+            _ => {
+                return Response::err(
+                    req_id,
+                    "invalid_input",
+                    "`changes.duration_seconds` must be a positive integer",
+                );
+            }
+        }
+    }
+
+    if changes.end.is_some() && changes.duration.is_some() {
+        return Response::err(
+            req_id,
+            "invalid_input",
+            "cannot specify both `end` and `duration_seconds`",
+        );
+    }
+
+    if let Some(sd_val) = raw_changes.get("start_date") {
+        let Some(s) = sd_val.as_str() else {
+            return Response::err(
+                req_id,
+                "invalid_input",
+                "`changes.start_date` must be a string",
+            );
+        };
+        match parse_iso_date(s) {
+            Ok(d) => changes.start_date = Some(d),
+            Err(e) => {
+                return Response::err(
+                    req_id,
+                    "invalid_input",
+                    format!("invalid `start_date`: {e}"),
+                );
+            }
+        }
+    }
+
+    if let Some(ed_val) = raw_changes.get("end_date") {
+        let Some(s) = ed_val.as_str() else {
+            return Response::err(
+                req_id,
+                "invalid_input",
+                "`changes.end_date` must be a string",
+            );
+        };
+        match parse_iso_date(s) {
+            Ok(d) => changes.end_date = Some(d),
+            Err(e) => {
+                return Response::err(req_id, "invalid_input", format!("invalid `end_date`: {e}"));
+            }
+        }
+    }
+
+    match parse_clearable_string(raw_changes, "location") {
+        Ok(v) => changes.location = v,
+        Err(msg) => return Response::err(req_id, "invalid_input", msg),
+    }
+    match parse_clearable_string(raw_changes, "notes") {
+        Ok(v) => changes.notes = v,
+        Err(msg) => return Response::err(req_id, "invalid_input", msg),
+    }
+    match parse_clearable_string(raw_changes, "url") {
+        Ok(v) => changes.url = v,
+        Err(msg) => return Response::err(req_id, "invalid_input", msg),
+    }
+
+    if raw_changes.contains_key("alarms") {
+        match parse_alarms_param(raw_changes) {
+            Ok(v) => changes.alarms = Some(v),
+            Err(msg) => return Response::err(req_id, "invalid_input", msg),
+        }
+    }
+
+    if let Some(rep_val) = raw_changes.get("repeat") {
+        match rep_val {
+            Value::Null => {
+                if span != WriteSpan::All {
+                    return Response::err(
+                        req_id,
+                        "invalid_input",
+                        "`--no-repeat` is valid only with `--span all`",
+                    );
+                }
+                changes.recurrence = Some(None);
+            }
+            Value::String(raw) => {
+                if let Err(e) = RRule::parse(raw) {
+                    return Response::err(req_id, "invalid_input", e);
+                }
+                changes.recurrence = Some(Some(raw.clone()));
+            }
+            _ => {
+                return Response::err(
+                    req_id,
+                    "invalid_input",
+                    "`changes.repeat` must be a string or null",
+                );
+            }
+        }
+    }
+
+    let tz = process_timezone();
+    match store.update_event(series_id, occurrence_start, changes, span, &tz) {
+        Ok(occ) => {
+            let rendered = render_event(occ, &tz);
+            Response::ok(
+                req_id,
+                serde_json::to_value(rendered).expect("EventJson serialization cannot fail"),
+            )
+        }
+        Err(err) => store_error_response(req_id, err),
+    }
+}
+
+fn handle_delete(
+    req_id: String,
+    params: &Map<String, Value>,
+    store: &dyn CalendarStore,
+) -> Response {
+    let Some(raw_id) = params.get("id").and_then(Value::as_str) else {
+        return Response::err(req_id, "invalid_input", "missing or non-string `id`");
+    };
+    let (series_id, occurrence_start) = match parse_event_id(raw_id) {
+        Ok(parsed) => parsed,
+        Err(msg) => return Response::err(req_id, "invalid_input", msg),
+    };
+
+    let (span, span_str) = match parse_span_param(params) {
+        Ok(parsed) => parsed,
+        Err(msg) => return Response::err(req_id, "invalid_input", msg),
+    };
+
+    let tz = process_timezone();
+    match store.delete_event(series_id, occurrence_start, span, &tz) {
+        Ok(()) => Response::ok(
+            req_id,
+            json!({
+                "deleted": raw_id,
+                "span": span_str,
+            }),
+        ),
+        Err(err) => store_error_response(req_id, err),
+    }
+}
+
 pub fn handle(line: &[u8], store: &dyn CalendarStore, socket: SocketKind) -> Response {
     let val: Value = match serde_json::from_slice(line) {
         Ok(val) => val,
@@ -651,6 +920,8 @@ pub fn handle(line: &[u8], store: &dyn CalendarStore, socket: SocketKind) -> Res
         "get" => handle_get(id, params, store),
         "free" => handle_free(id, params, store),
         "add" => handle_add(id, params, store),
+        "update" => handle_update(id, params, store),
+        "delete" => handle_delete(id, params, store),
         other => Response::err(id, "invalid_input", format!("unknown op: {other}")),
     }
 }

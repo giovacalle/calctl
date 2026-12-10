@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use jiff::civil::{Date, DateTime, Weekday};
 use jiff::tz::TimeZone;
@@ -150,6 +150,219 @@ impl RRule {
             by_day,
             by_monthday,
         })
+    }
+
+    /// Serializes this rule back to canonical RRULE text (without `RRULE:` prefix).
+    pub fn to_rrule_string(&self) -> String {
+        let mut parts = Vec::new();
+        let freq_str = match self.freq {
+            Freq::Daily => "DAILY",
+            Freq::Weekly => "WEEKLY",
+            Freq::Monthly => "MONTHLY",
+            Freq::Yearly => "YEARLY",
+        };
+        parts.push(format!("FREQ={freq_str}"));
+
+        if self.interval > 1 {
+            parts.push(format!("INTERVAL={}", self.interval));
+        }
+
+        if let Some(days) = &self.by_day {
+            let toks: Vec<&str> = days
+                .iter()
+                .map(|wd| match wd {
+                    Weekday::Monday => "MO",
+                    Weekday::Tuesday => "TU",
+                    Weekday::Wednesday => "WE",
+                    Weekday::Thursday => "TH",
+                    Weekday::Friday => "FR",
+                    Weekday::Saturday => "SA",
+                    Weekday::Sunday => "SU",
+                })
+                .collect();
+            parts.push(format!("BYDAY={}", toks.join(",")));
+        }
+
+        if let Some(mdays) = &self.by_monthday {
+            let toks: Vec<String> = mdays.iter().map(i8::to_string).collect();
+            parts.push(format!("BYMONTHDAY={}", toks.join(",")));
+        }
+
+        if let Some(count) = self.count {
+            parts.push(format!("COUNT={count}"));
+        } else if let Some(until) = self.until {
+            match until {
+                Until::Date(d) => {
+                    parts.push(format!(
+                        "UNTIL={:04}{:02}{:02}",
+                        d.year(),
+                        d.month(),
+                        d.day()
+                    ));
+                }
+                Until::Timestamp(ts) => {
+                    let dt = TimeZone::UTC.to_datetime(ts);
+                    parts.push(format!(
+                        "UNTIL={:04}{:02}{:02}T{:02}{:02}{:02}Z",
+                        dt.year(),
+                        dt.month(),
+                        dt.day(),
+                        dt.hour(),
+                        dt.minute(),
+                        dt.second()
+                    ));
+                }
+            }
+        }
+
+        parts.join(";")
+    }
+
+    /// Returns a copy of this rule truncated at `until` (replacing any `COUNT` or `UNTIL`).
+    pub fn with_until(&self, until: Until) -> Self {
+        let mut clone = self.clone();
+        clone.count = None;
+        clone.until = Some(until);
+        clone
+    }
+
+    /// Returns a copy of this rule with `COUNT = count` (replacing any `UNTIL`).
+    pub fn with_count(&self, count: usize) -> Self {
+        let mut clone = self.clone();
+        clone.until = None;
+        clone.count = Some(count);
+        clone
+    }
+
+    /// Counts how many timed rule occurrences occur strictly before `target_start`.
+    pub fn count_timed_before(
+        &self,
+        dtstart: DateTime,
+        event_tz: &TimeZone,
+        target_start: Timestamp,
+    ) -> usize {
+        let mut count = 0;
+        let target_end_date = event_tz
+            .to_datetime(target_start)
+            .date()
+            .checked_add(Span::new().days(2))
+            .unwrap_or_else(|_| Date::constant(9999, 12, 31));
+        let max_date = self.effective_max_date(event_tz, Some(target_end_date));
+
+        self.for_each_candidate_date(dtstart.date(), max_date, |occ_date| {
+            let Ok(start_ts) = event_tz.to_timestamp(occ_date.to_datetime(dtstart.time())) else {
+                return LoopControl::Stop;
+            };
+            if !self.within_until(occ_date, start_ts) || start_ts >= target_start {
+                return LoopControl::Stop;
+            }
+            count += 1;
+            LoopControl::Continue
+        });
+        count
+    }
+
+    /// Counts how many all-day rule occurrences occur strictly before `target_start`.
+    pub fn count_all_day_before(
+        &self,
+        start_date: Date,
+        display_tz: &TimeZone,
+        target_start: Timestamp,
+    ) -> usize {
+        let mut count = 0;
+        let target_end_date = display_tz
+            .to_datetime(target_start)
+            .date()
+            .checked_add(Span::new().days(2))
+            .unwrap_or_else(|_| Date::constant(9999, 12, 31));
+        let max_date = self.effective_max_date(display_tz, Some(target_end_date));
+
+        self.for_each_candidate_date(start_date, max_date, |occ_date| {
+            let Ok(start_ts) = date_midnight_in_tz(occ_date, display_tz) else {
+                return LoopControl::Stop;
+            };
+            if !self.within_until(occ_date, start_ts) || start_ts >= target_start {
+                return LoopControl::Stop;
+            }
+            count += 1;
+            LoopControl::Continue
+        });
+        count
+    }
+
+    /// Returns the first timed rule occurrence not present in `deleted`.
+    pub fn first_timed_not_in(
+        &self,
+        dtstart: DateTime,
+        event_tz: &TimeZone,
+        duration: SignedDuration,
+        deleted: &BTreeSet<Timestamp>,
+    ) -> Option<(Timestamp, Timestamp)> {
+        let mut found = None;
+        let max_date = self.effective_max_date(
+            event_tz,
+            Some(
+                Date::new((dtstart.year().saturating_add(400)).min(9999), 12, 31)
+                    .unwrap_or_else(|_| Date::constant(9999, 12, 31)),
+            ),
+        );
+
+        self.for_each_candidate_date(dtstart.date(), max_date, |occ_date| {
+            let Ok(start_ts) = event_tz.to_timestamp(occ_date.to_datetime(dtstart.time())) else {
+                return LoopControl::Stop;
+            };
+            if !self.within_until(occ_date, start_ts) {
+                return LoopControl::Stop;
+            }
+            if deleted.contains(&start_ts) {
+                return LoopControl::Continue;
+            }
+            let end_ts = start_ts.checked_add(duration).unwrap_or(start_ts);
+            found = Some((start_ts, end_ts));
+            LoopControl::Stop
+        });
+
+        found
+    }
+
+    /// Returns the first all-day rule occurrence not present in `deleted`.
+    pub fn first_all_day_not_in(
+        &self,
+        start_date: Date,
+        day_count: i64,
+        display_tz: &TimeZone,
+        deleted: &BTreeSet<Timestamp>,
+    ) -> Option<(Timestamp, Timestamp)> {
+        let mut found = None;
+        let max_date = self.effective_max_date(
+            display_tz,
+            Some(
+                Date::new((start_date.year().saturating_add(400)).min(9999), 12, 31)
+                    .unwrap_or_else(|_| Date::constant(9999, 12, 31)),
+            ),
+        );
+
+        self.for_each_candidate_date(start_date, max_date, |occ_date| {
+            let Ok(start_ts) = date_midnight_in_tz(occ_date, display_tz) else {
+                return LoopControl::Stop;
+            };
+            if !self.within_until(occ_date, start_ts) {
+                return LoopControl::Stop;
+            }
+            if deleted.contains(&start_ts) {
+                return LoopControl::Continue;
+            }
+            let Ok(end_date) = occ_date.checked_add(Span::new().days(day_count)) else {
+                return LoopControl::Stop;
+            };
+            let Ok(end_ts) = date_midnight_in_tz(end_date, display_tz) else {
+                return LoopControl::Stop;
+            };
+            found = Some((start_ts, end_ts));
+            LoopControl::Stop
+        });
+
+        found
     }
 
     /// Expands a timed recurring event into `(start, end)` instants overlapping `[range_start, range_end)`.

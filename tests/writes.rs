@@ -269,6 +269,18 @@ fn write_to_read_only_calendar_exits_14() {
     assert_eq!(out.status.code(), Some(14));
     assert!(out.stdout.is_empty());
     assert_eq!(parse_stderr_error(&out)["error"]["code"], "invalid_input");
+
+    let move_ro = run_calctl_env(
+        &["update", "evt-dentist", "--calendar", "Holidays"],
+        daemon.socket_dir(),
+        &[("TZ", tz)],
+    );
+    assert_eq!(move_ro.status.code(), Some(14));
+    assert!(move_ro.stdout.is_empty());
+    assert_eq!(
+        parse_stderr_error(&move_ro)["error"]["code"],
+        "invalid_input"
+    );
 }
 
 #[test]
@@ -347,6 +359,29 @@ fn writes_disabled_toggle_without_restart() {
         "writes_disabled"
     );
 
+    // update and delete via CLI also exit 13 (even with invalid --span).
+    for args in [
+        &[
+            "update",
+            "evt-dentist",
+            "--title",
+            "Blocked",
+            "--span",
+            "sometimes",
+        ][..],
+        &["delete", "evt-dentist", "--span", "sometimes"][..],
+    ] {
+        let out = run_calctl_env(args, daemon.socket_dir(), &[("TZ", tz)]);
+        assert_eq!(
+            out.status.code(),
+            Some(13),
+            "expected exit 13 for {args:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        assert_eq!(parse_stderr_error(&out)["error"]["code"], "writes_disabled");
+    }
+
     // Raw write ops with invalid params also get writes_disabled before validation.
     let write_sock = daemon.socket_dir().join("write.sock");
     for raw in [
@@ -403,4 +438,478 @@ fn writes_disabled_toggle_without_restart() {
         parse_stderr_error(&add_bad_cfg)["error"]["code"],
         "invalid_input"
     );
+}
+
+#[test]
+fn delete_returns_id_and_span() {
+    let tz = "Europe/Rome";
+    let daemon = Daemon::start_with_env(&[("TZ", tz)]);
+
+    let res = run_json(&["delete", "evt-dentist"], &daemon, tz);
+    assert_eq!(
+        res,
+        json!({
+            "deleted": "evt-dentist",
+            "span": "this"
+        })
+    );
+
+    let after = run_calctl_env(&["get", "evt-dentist"], daemon.socket_dir(), &[("TZ", tz)]);
+    assert_eq!(after.status.code(), Some(12));
+    assert_eq!(parse_stderr_error(&after)["error"]["code"], "not_found");
+
+    // Non-recurring delete with explicit --span all accepts and echoes the span.
+    let res_all = run_json(&["delete", "evt-offsite", "--span", "all"], &daemon, tz);
+    assert_eq!(
+        res_all,
+        json!({
+            "deleted": "evt-offsite",
+            "span": "all"
+        })
+    );
+}
+
+#[test]
+fn update_changes_only_passed_fields() {
+    let tz = "Europe/Rome";
+    let daemon = Daemon::start_with_env(&[("TZ", tz)]);
+
+    let updated = run_json(
+        &["update", "evt-dentist", "--title", "Dentist checkup"],
+        &daemon,
+        tz,
+    );
+    assert_eq!(updated["id"], "evt-dentist");
+    assert_eq!(updated["title"], "Dentist checkup");
+    assert_eq!(updated["start"], "2030-01-08T14:00:00+01:00");
+    assert_eq!(updated["end"], "2030-01-08T15:00:00+01:00");
+    assert_eq!(updated["location"], "Via Roma 1");
+    assert_eq!(updated["notes"], "Bring X-rays");
+    assert_eq!(updated["url"], "https://dentist.example.com");
+
+    // Empty string clears location/notes/url; --alarm replaces the alarm list.
+    let cleared = run_json(
+        &[
+            "update",
+            "evt-dentist",
+            "--location",
+            "",
+            "--notes",
+            "",
+            "--url",
+            "",
+            "--alarm",
+            "15",
+            "--alarm",
+            "5",
+        ],
+        &daemon,
+        tz,
+    );
+    assert_eq!(cleared["title"], "Dentist checkup");
+    assert!(cleared["location"].is_null());
+    assert!(cleared["notes"].is_null());
+    assert!(cleared["url"].is_null());
+    assert_eq!(cleared["alarms"], json!([15, 5]));
+}
+
+#[test]
+fn update_span_this_changes_one_occurrence() {
+    let tz = "Europe/Rome";
+    let daemon = Daemon::start_with_env(&[("TZ", tz)]);
+
+    let target_id = "evt-standup@2030-01-14T08:00:00Z";
+    let updated = run_json(
+        &[
+            "update",
+            target_id,
+            "--title",
+            "Special standup",
+            "--start",
+            "2030-01-14T11:00",
+            "--duration",
+            "30m",
+            "--location",
+            "Room 9",
+        ],
+        &daemon,
+        tz,
+    );
+
+    // Occurrence id keeps the original occurrence start suffix even after moving start.
+    assert_eq!(updated["id"], target_id);
+    assert_eq!(updated["series_id"], "evt-standup");
+    assert_eq!(updated["title"], "Special standup");
+    assert_eq!(updated["start"], "2030-01-14T11:00:00+01:00");
+    assert_eq!(updated["end"], "2030-01-14T11:30:00+01:00");
+    assert_eq!(updated["location"], "Room 9");
+
+    // `get <old id>` still works and returns the moved start and updated fields.
+    let fetched = run_json(&["get", target_id], &daemon, tz);
+    assert_eq!(fetched, updated);
+
+    // Neighboring occurrences remain untouched.
+    let first = run_json(&["get", "evt-standup@2030-01-07T08:00:00Z"], &daemon, tz);
+    assert_eq!(first["title"], "Team standup");
+    assert_eq!(first["start"], "2030-01-07T09:00:00+01:00");
+    assert_eq!(first["location"], "Room 4");
+
+    let third = run_json(&["get", "evt-standup@2030-01-21T08:00:00Z"], &daemon, tz);
+    assert_eq!(third["title"], "Team standup");
+    assert_eq!(third["start"], "2030-01-21T09:00:00+01:00");
+    assert_eq!(third["location"], "Room 4");
+
+    // Listing across the range includes the moved occurrence at its new time.
+    let list = run_json(
+        &[
+            "events",
+            "--from",
+            "2030-01-06",
+            "--to",
+            "2030-01-22",
+            "--calendar",
+            "Work",
+        ],
+        &daemon,
+        tz,
+    );
+    let standups: Vec<&Value> = list
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter(|e| e["series_id"] == "evt-standup")
+        .collect();
+    assert_eq!(standups.len(), 3);
+    assert_eq!(standups[1]["id"], target_id);
+    assert_eq!(standups[1]["start"], "2030-01-14T11:00:00+01:00");
+}
+
+#[test]
+fn update_span_future_changes_tail() {
+    let tz = "Europe/Rome";
+    let daemon = Daemon::start_with_env(&[("TZ", tz)]);
+
+    let updated = run_json(
+        &[
+            "update",
+            "evt-standup@2030-01-21T08:00:00Z",
+            "--span",
+            "future",
+            "--title",
+            "New standup",
+            "--start",
+            "2030-01-21T10:00",
+            "--duration",
+            "30m",
+        ],
+        &daemon,
+        tz,
+    );
+
+    let new_series_id = updated["series_id"].as_str().expect("new series_id");
+    assert_ne!(new_series_id, "evt-standup");
+    assert_eq!(updated["title"], "New standup");
+    assert_eq!(updated["start"], "2030-01-21T10:00:00+01:00");
+    assert_eq!(updated["end"], "2030-01-21T10:30:00+01:00");
+
+    let all_events = run_json(
+        &[
+            "events",
+            "--from",
+            "2030-01-01",
+            "--to",
+            "2030-04-01",
+            "--calendar",
+            "Work",
+        ],
+        &daemon,
+        tz,
+    );
+    let arr = all_events.as_array().expect("events array");
+    let old_tail: Vec<&Value> = arr
+        .iter()
+        .filter(|e| e["series_id"] == "evt-standup")
+        .collect();
+    let new_tail: Vec<&Value> = arr
+        .iter()
+        .filter(|e| e["series_id"] == new_series_id)
+        .collect();
+
+    assert_eq!(old_tail.len(), 2, "expected 2 old standups: {old_tail:?}");
+    assert_eq!(old_tail[0]["start"], "2030-01-07T09:00:00+01:00");
+    assert_eq!(old_tail[1]["start"], "2030-01-14T09:00:00+01:00");
+    assert!(old_tail.iter().all(|e| e["title"] == "Team standup"));
+
+    assert_eq!(new_tail.len(), 8, "expected 8 new standups: {new_tail:?}");
+    assert_eq!(new_tail[0]["start"], "2030-01-21T10:00:00+01:00");
+    assert_eq!(new_tail[0]["end"], "2030-01-21T10:30:00+01:00");
+    assert_eq!(new_tail[7]["start"], "2030-03-11T10:00:00+01:00");
+    assert!(new_tail.iter().all(|e| e["title"] == "New standup"));
+}
+
+#[test]
+fn update_span_all_changes_series() {
+    let tz = "Europe/Rome";
+    let daemon = Daemon::start_with_env(&[("TZ", tz)]);
+
+    let updated = run_json(
+        &[
+            "update",
+            "evt-standup@2030-01-14T08:00:00Z",
+            "--span",
+            "all",
+            "--title",
+            "All standup",
+            "--start",
+            "2030-01-14T10:00",
+            "--duration",
+            "30m",
+        ],
+        &daemon,
+        tz,
+    );
+    assert_eq!(updated["series_id"], "evt-standup");
+    assert_eq!(updated["title"], "All standup");
+    assert_eq!(updated["start"], "2030-01-14T10:00:00+01:00");
+    assert_eq!(updated["end"], "2030-01-14T10:30:00+01:00");
+
+    let all_events = run_json(
+        &[
+            "events",
+            "--from",
+            "2030-01-01",
+            "--to",
+            "2030-04-01",
+            "--calendar",
+            "Work",
+        ],
+        &daemon,
+        tz,
+    );
+    let standups: Vec<&Value> = all_events
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["series_id"] == "evt-standup")
+        .collect();
+    assert_eq!(standups.len(), 10);
+    assert_eq!(standups[0]["start"], "2030-01-07T10:00:00+01:00");
+    assert_eq!(standups[0]["end"], "2030-01-07T10:30:00+01:00");
+    assert_eq!(standups[1]["start"], "2030-01-14T10:00:00+01:00");
+    assert!(standups.iter().all(|e| e["title"] == "All standup"));
+}
+
+#[test]
+fn delete_span_this_future_all() {
+    let tz = "Europe/Rome";
+    let daemon = Daemon::start_with_env(&[("TZ", tz)]);
+
+    let count_standups = |daemon: &Daemon| -> usize {
+        let evts = run_json(
+            &[
+                "events",
+                "--from",
+                "2030-01-01",
+                "--to",
+                "2030-04-01",
+                "--calendar",
+                "Work",
+            ],
+            daemon,
+            tz,
+        );
+        evts.as_array()
+            .expect("array")
+            .iter()
+            .filter(|e| e["series_id"] == "evt-standup")
+            .count()
+    };
+
+    assert_eq!(count_standups(&daemon), 10);
+
+    // Delete 5th occurrence with --span this -> 9 left.
+    let del_one = run_json(
+        &[
+            "delete",
+            "evt-standup@2030-02-04T08:00:00Z",
+            "--span",
+            "this",
+        ],
+        &daemon,
+        tz,
+    );
+    assert_eq!(
+        del_one,
+        json!({
+            "deleted": "evt-standup@2030-02-04T08:00:00Z",
+            "span": "this"
+        })
+    );
+    assert_eq!(count_standups(&daemon), 9);
+
+    // Delete future from the 3rd occurrence -> leaves 2 (Jan 7 and Jan 14).
+    let del_future = run_json(
+        &[
+            "delete",
+            "evt-standup@2030-01-21T08:00:00Z",
+            "--span",
+            "future",
+        ],
+        &daemon,
+        tz,
+    );
+    assert_eq!(
+        del_future,
+        json!({
+            "deleted": "evt-standup@2030-01-21T08:00:00Z",
+            "span": "future"
+        })
+    );
+    assert_eq!(count_standups(&daemon), 2);
+
+    // Delete all -> leaves 0, and `get evt-standup` exits 12.
+    let del_all = run_json(&["delete", "evt-standup", "--span", "all"], &daemon, tz);
+    assert_eq!(
+        del_all,
+        json!({
+            "deleted": "evt-standup",
+            "span": "all"
+        })
+    );
+    assert_eq!(count_standups(&daemon), 0);
+
+    let after = run_calctl_env(&["get", "evt-standup"], daemon.socket_dir(), &[("TZ", tz)]);
+    assert_eq!(after.status.code(), Some(12));
+    assert_eq!(parse_stderr_error(&after)["error"]["code"], "not_found");
+}
+
+#[test]
+fn ambiguous_bare_series_id_exits_14() {
+    let tz = "Europe/Rome";
+
+    // Case 1: first occurrence deleted -> bare series id with --span this or --span future is ambiguous (14),
+    // while --span all still works.
+    let daemon1 = Daemon::start_with_env(&[("TZ", tz)]);
+    let _ = run_json(
+        &[
+            "delete",
+            "evt-standup@2030-01-07T08:00:00Z",
+            "--span",
+            "this",
+        ],
+        &daemon1,
+        tz,
+    );
+
+    for args in [
+        &["update", "evt-standup", "--span", "this", "--title", "X"][..],
+        &["delete", "evt-standup", "--span", "this"][..],
+        &["update", "evt-standup", "--span", "future", "--title", "X"][..],
+        &["delete", "evt-standup", "--span", "future"][..],
+    ] {
+        let out = run_calctl_env(args, daemon1.socket_dir(), &[("TZ", tz)]);
+        assert_eq!(
+            out.status.code(),
+            Some(14),
+            "expected exit 14 for {args:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(parse_stderr_error(&out)["error"]["code"], "invalid_input");
+    }
+
+    let ok_all = run_json(
+        &[
+            "update",
+            "evt-standup",
+            "--span",
+            "all",
+            "--title",
+            "Renamed all",
+        ],
+        &daemon1,
+        tz,
+    );
+    assert_eq!(ok_all["title"], "Renamed all");
+
+    // Case 2: first occurrence detached via --span this -> bare series id with --span this exits 14.
+    let daemon2 = Daemon::start_with_env(&[("TZ", tz)]);
+    let _ = run_json(
+        &[
+            "update",
+            "evt-standup@2030-01-07T08:00:00Z",
+            "--span",
+            "this",
+            "--title",
+            "Detached first",
+        ],
+        &daemon2,
+        tz,
+    );
+    let out_detached = run_calctl_env(
+        &["update", "evt-standup", "--span", "this", "--title", "Y"],
+        daemon2.socket_dir(),
+        &[("TZ", tz)],
+    );
+    assert_eq!(out_detached.status.code(), Some(14));
+    assert_eq!(
+        parse_stderr_error(&out_detached)["error"]["code"],
+        "invalid_input"
+    );
+}
+
+#[test]
+fn bad_span_exits_14() {
+    let tz = "Europe/Rome";
+    let daemon = Daemon::start_with_env(&[("TZ", tz)]);
+
+    for args in [
+        &[
+            "update",
+            "evt-standup",
+            "--span",
+            "sometimes",
+            "--title",
+            "X",
+        ][..],
+        &["delete", "evt-standup", "--span", "sometimes"][..],
+    ] {
+        let out = run_calctl_env(args, daemon.socket_dir(), &[("TZ", tz)]);
+        assert_eq!(out.status.code(), Some(14));
+        assert!(out.stdout.is_empty());
+        assert_eq!(parse_stderr_error(&out)["error"]["code"], "invalid_input");
+    }
+}
+
+#[test]
+fn unknown_id_write_exits_12() {
+    let tz = "Europe/Rome";
+    let daemon = Daemon::start_with_env(&[("TZ", tz)]);
+
+    for args in [
+        &["update", "nope", "--title", "X"][..],
+        &["delete", "nope"][..],
+        &["update", "evt-standup@2030-01-14T08:30:00Z", "--title", "X"][..],
+        &["delete", "evt-standup@2030-01-14T08:30:00Z"][..],
+        &[
+            "add",
+            "--calendar",
+            "NoSuchCalendar",
+            "--title",
+            "X",
+            "--start",
+            "2030-02-01T12:00",
+            "--duration",
+            "1h",
+        ][..],
+    ] {
+        let out = run_calctl_env(args, daemon.socket_dir(), &[("TZ", tz)]);
+        assert_eq!(
+            out.status.code(),
+            Some(12),
+            "expected exit 12 for {args:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        assert_eq!(parse_stderr_error(&out)["error"]["code"], "not_found");
+    }
 }
