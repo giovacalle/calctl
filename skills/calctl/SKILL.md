@@ -38,7 +38,7 @@ Write into `--notes` and `--url` only what the user asked to include: those fiel
 | Which calendars exist; which are `writable`, which is `default` | `calctl calendars` |
 | What is coming up (today through +7 days) | `calctl events` |
 | A range | `calctl events --from 2026-03-02 --to 2026-03-08` |
-| Only some calendars | `--calendar <id or title>` (repeatable) |
+| Only some calendars | `--calendar '<id or title>'` (repeatable) |
 | Find by text in title, location or notes | `--search 'dentist'` (case-insensitive substring) |
 | Cap a large range | `--limit 50` |
 | One event or occurrence in full | `calctl get '<id>'` |
