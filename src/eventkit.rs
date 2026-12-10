@@ -23,7 +23,7 @@ use crate::protocol::ErrorBody;
 use crate::rrule::{Freq, RRule, Until};
 use crate::store::{
     Attendee, Availability, Calendar, CalendarStore, EventChanges, EventOccurrence, NewEvent,
-    NewEventTiming, Organizer, StoreError, WriteSpan,
+    NewEventTiming, Organizer, StoreError, WriteSpan, last_day_until,
 };
 
 const PERMISSION_DENIED_MSG: &str = "Calendar full access is not granted. Run `calctl daemon install` and click Allow on the Mac's screen, or enable calctl in System Settings > Privacy & Security > Calendars.";
@@ -360,6 +360,28 @@ fn format_int_list(vals: &[NSInteger]) -> String {
 }
 
 fn ek_rule_to_rrule_string(rule: &EKRecurrenceRule, all_day: bool) -> Option<String> {
+    // EventKit keeps a saved all-day series' end as the floating end of the last day
+    // (23:59:59 read as UTC), whatever zone it was written in.
+    render_ek_rule(rule, all_day, &TimeZone::UTC)
+}
+
+/// Renders a rule not saved yet, whose all-day end was written by
+/// [`all_day_rule_end`] as the end of the last day in `display_tz`.
+fn unsaved_ek_rule_to_rrule_string(
+    rule: &EKRecurrenceRule,
+    all_day: bool,
+    display_tz: &TimeZone,
+) -> Option<String> {
+    render_ek_rule(rule, all_day, display_tz)
+}
+
+/// Renders `rule` as RRULE text; an all-day end is the date of `endDate` in
+/// `all_day_end_zone`.
+fn render_ek_rule(
+    rule: &EKRecurrenceRule,
+    all_day: bool,
+    all_day_end_zone: &TimeZone,
+) -> Option<String> {
     let freq_str = match unsafe { rule.frequency() } {
         EKRecurrenceFrequency::Daily => "DAILY",
         EKRecurrenceFrequency::Weekly => "WEEKLY",
@@ -430,9 +452,7 @@ fn ek_rule_to_rrule_string(rule: &EKRecurrenceRule, all_day: bool) -> Option<Str
         } else if let Some(end_date) = unsafe { end.endDate() } {
             let ts = nsdate_to_timestamp(&end_date).ok()?;
             if all_day {
-                // EventKit keeps an all-day series' end as the floating end of the
-                // last day (23:59:59 read as UTC), whatever zone it was written in.
-                let d = TimeZone::UTC.to_datetime(ts).date();
+                let d = all_day_end_zone.to_datetime(ts).date();
                 parts.push(format!(
                     "UNTIL={:04}{:02}{:02}",
                     d.year(),
@@ -524,24 +544,45 @@ fn clone_ek_rule_with(
     Ok(cloned)
 }
 
-/// Re-expresses the date-based end of a series' kept rule when an update switches it
-/// between all-day and timed. EventKit keeps an all-day series' end as the floating
-/// end of its last day (23:59:59 read as UTC) and a timed series' end as an instant,
-/// so the old value would move the last occurrence by up to a day. The last day is
-/// kept and written the way `rrule_to_ek_rule` writes a date-only `UNTIL`.
+/// The end `rrule_to_ek_rule` writes for a date-only `UNTIL` of `last_day`: the end of
+/// that day in `display_tz`, which EventKit stores for an all-day series as the
+/// floating end of the day.
+fn all_day_rule_end(
+    last_day: Date,
+    display_tz: &TimeZone,
+) -> Result<Retained<EKRecurrenceEnd>, StoreError> {
+    let end_ts = display_tz
+        .to_timestamp(last_day.at(23, 59, 59, 0))
+        .map_err(|e| {
+            StoreError::InvalidInput(format!("cannot resolve UNTIL date {last_day}: {e}"))
+        })?;
+    Ok(unsafe { EKRecurrenceEnd::recurrenceEndWithEndDate(&timestamp_to_nsdate(end_ts)) })
+}
+
+/// Re-expresses the date-based end of a rule kept from a series with schedule `old`
+/// for a series that is now all-day (`is_all_day`) or timed, keeping the last day.
+/// EventKit keeps an all-day series' end as the floating end of its last day
+/// (23:59:59 read as UTC) and a timed series' end as an instant. Saving the stored
+/// floating value again, or a timed instant on an all-day series, moves the last
+/// occurrence by up to a day, so every rule kept from an all-day series, or switched
+/// from timed to all-day, gets its end written the way `rrule_to_ek_rule` writes a
+/// date-only `UNTIL`. A timed series' last day is the day of its last occurrence: the
+/// day before the end's date when the end falls earlier in the day than the series
+/// starts, as after a future split. Timed to timed keeps the instant.
 ///
 /// `planned` is the rule the update already plans to set, or `None` when it keeps the
 /// series' rule (`orig_rules`) as is. Returns the rule to set, or `None` to keep it.
-/// A rule with a non-default `WKST` is left alone: EventKit cannot rebuild it, and
-/// refusing would block a switch that otherwise succeeds.
-fn refit_rule_end_for_all_day_switch(
+/// A series with more than one rule, or a rule with a non-default `WKST`, is left
+/// alone and keeps its old end: EventKit cannot rebuild such a rule, and refusing
+/// would block an update that otherwise succeeds.
+fn refit_rule_end(
     planned: Option<Retained<EKRecurrenceRule>>,
     orig_rules: Option<&NSArray<EKRecurrenceRule>>,
-    was_all_day: bool,
+    old: &EkSchedule,
     is_all_day: bool,
     display_tz: &TimeZone,
 ) -> Result<Option<Retained<EKRecurrenceRule>>, StoreError> {
-    if was_all_day == is_all_day {
+    if matches!(old, EkSchedule::Timed { .. }) && !is_all_day {
         return Ok(planned);
     }
     let base = match &planned {
@@ -564,19 +605,72 @@ fn refit_rule_end_for_all_day_switch(
         return Ok(planned);
     };
     let end_ts = nsdate_to_timestamp(&end_date)?;
-    let last_day = if was_all_day {
-        TimeZone::UTC.to_datetime(end_ts).date()
-    } else {
-        display_tz.to_datetime(end_ts).date()
-    };
-    let new_end_ts = display_tz
-        .to_timestamp(last_day.at(23, 59, 59, 0))
-        .map_err(|e| {
-            StoreError::InvalidInput(format!("cannot resolve UNTIL date {last_day}: {e}"))
-        })?;
-    let new_end =
-        unsafe { EKRecurrenceEnd::recurrenceEndWithEndDate(&timestamp_to_nsdate(new_end_ts)) };
+    let last_day = match old {
+        EkSchedule::AllDay { .. } => Some(TimeZone::UTC.to_datetime(end_ts).date()),
+        EkSchedule::Timed { start, tz, .. } => {
+            last_day_until(end_ts, tz.to_datetime(*start).time(), tz)
+        }
+    }
+    .ok_or_else(|| {
+        StoreError::InvalidInput(format!("cannot resolve the last day before UNTIL {end_ts}"))
+    })?;
+    let new_end = all_day_rule_end(last_day, display_tz)?;
     clone_ek_rule_with(&base, None, Some(Some(&new_end))).map(Some)
+}
+
+/// Ends the series `series_id` just before `target_occ_start` after a `FutureEvents`
+/// split moved that occurrence and the later ones to a new series, the way the
+/// in-memory store truncates it: a timed series ends 1 s before the split occurrence,
+/// an all-day series on the day before it. EventKit's native split sets an end of its
+/// own, which can drop the last day kept (an all-day series whose tail turns timed
+/// keeps one day too few) and renders differently from the in-memory store.
+///
+/// A series with more than one rule, or a rule with a non-default `WKST`, keeps
+/// EventKit's end, as in [`refit_rule_end`].
+fn truncate_split_original(
+    series_id: &str,
+    target_occ_start: Timestamp,
+    display_tz: &TimeZone,
+) -> Result<(), StoreError> {
+    let store = unsafe { EKEventStore::new() };
+    let ns_id = NSString::from_str(series_id);
+    let Some(orig) = (unsafe { store.eventWithIdentifier(&ns_id) }) else {
+        return Ok(());
+    };
+    let all_day = unsafe { orig.isAllDay() };
+    let rules = unsafe { orig.recurrenceRules() }
+        .map(|rules| rules.to_vec())
+        .unwrap_or_default();
+    let [rule] = rules.as_slice() else {
+        return Ok(());
+    };
+    if has_non_default_wkst(rule) {
+        return Ok(());
+    }
+    let new_end = if all_day {
+        let target_day = display_tz.to_datetime(target_occ_start).date();
+        let last_day = target_day
+            .yesterday()
+            .map_err(|e| StoreError::InvalidInput(format!("cannot truncate series: {e}")))?;
+        all_day_rule_end(last_day, display_tz)?
+    } else {
+        let before = target_occ_start
+            .checked_sub(SignedDuration::from_secs(1))
+            .map_err(|e| StoreError::InvalidInput(format!("cannot truncate series: {e}")))?;
+        unsafe { EKRecurrenceEnd::recurrenceEndWithEndDate(&timestamp_to_nsdate(before)) }
+    };
+    let truncated = clone_ek_rule_with(rule, None, Some(Some(&new_end)))?;
+    let expected = unsaved_ek_rule_to_rrule_string(&truncated, all_day, display_tz);
+    if expected.is_none() || ek_rule_to_rrule_string(rule, all_day) == expected {
+        return Ok(());
+    }
+    set_ek_recurrence_rule(&orig, Some(&truncated));
+    unsafe { store.saveEvent_span_commit_error(&orig, EKSpan::FutureEvents, true) }.map_err(|e| {
+        ns_error_to_store_error(
+            "split saved, but failed to end the original series before it",
+            &e,
+        )
+    })
 }
 
 fn shifted_days_for_ek_rule(
@@ -1838,10 +1932,10 @@ impl CalendarStore for EventKitStore {
                             display_tz,
                         )?;
                         if changes.recurrence.is_none() {
-                            tail_ek_rule = refit_rule_end_for_all_day_switch(
+                            tail_ek_rule = refit_rule_end(
                                 tail_ek_rule,
                                 orig_rules.as_deref(),
-                                matches!(target_sched, EkSchedule::AllDay { .. }),
+                                &master_sched,
                                 matches!(new_sched, EkSchedule::AllDay { .. }),
                                 display_tz,
                             )?;
@@ -1855,8 +1949,11 @@ impl CalendarStore for EventKitStore {
                             Some(ek_rule) => {
                                 let expected_all_day =
                                     matches!(new_sched, EkSchedule::AllDay { .. });
-                                let expected_str =
-                                    ek_rule_to_rrule_string(ek_rule, expected_all_day);
+                                let expected_str = unsaved_ek_rule_to_rrule_string(
+                                    ek_rule,
+                                    expected_all_day,
+                                    display_tz,
+                                );
                                 let fresh_copy = clone_ek_rule_with(ek_rule, None, None)?;
                                 Some((expected_str, fresh_copy))
                             }
@@ -1914,6 +2011,12 @@ impl CalendarStore for EventKitStore {
                             }
                         }
 
+                        if new_series_id != series_id
+                            && target_occ_start > master_sched.start_timestamp(display_tz)?
+                        {
+                            truncate_split_original(series_id, target_occ_start, display_tz)?;
+                        }
+
                         let new_first_ts = new_sched.start_timestamp(display_tz)?;
                         Ok((new_series_id, Some(new_first_ts), true))
                     }
@@ -1948,12 +2051,14 @@ impl CalendarStore for EventKitStore {
                             wd_shift,
                             display_tz,
                         )?;
-                        if changes.recurrence.is_none() {
-                            new_rule_change = refit_rule_end_for_all_day_switch(
+                        let was_all_day = matches!(master_sched, EkSchedule::AllDay { .. });
+                        let is_all_day = matches!(new_master_sched, EkSchedule::AllDay { .. });
+                        if changes.recurrence.is_none() && was_all_day != is_all_day {
+                            new_rule_change = refit_rule_end(
                                 new_rule_change.flatten(),
                                 orig_rules.as_deref(),
-                                matches!(master_sched, EkSchedule::AllDay { .. }),
-                                matches!(new_master_sched, EkSchedule::AllDay { .. }),
+                                &master_sched,
+                                is_all_day,
                                 display_tz,
                             )?
                             .map(Some);

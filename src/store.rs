@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 
-use jiff::civil::{Date, DateTime, Weekday};
+use jiff::civil::{Date, DateTime, Time, Weekday};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Span, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -196,18 +196,22 @@ fn canonical_rrule(
     display_tz: &TimeZone,
 ) -> Result<(RRule, String), StoreError> {
     let rule = RRule::parse(raw).map_err(StoreError::InvalidInput)?;
-    let rule = fit_until(rule, schedule, display_tz)?;
+    let rule = fit_until(rule, schedule, schedule, display_tz)?;
     let text = rule.to_rrule_string();
     Ok((rule, text))
 }
 
 /// Gives `UNTIL` the value type of the event's start, as RFC 5545 requires and as
-/// EventKit stores and renders it. On a timed event a date-only `UNTIL` becomes the
-/// last second of that day in `display_tz` (a UTC date-time); on an all-day event a
-/// date-time `UNTIL` becomes its date in `display_tz`.
+/// EventKit stores and renders it, keeping the series' last day. On a timed event a
+/// date-only `UNTIL` becomes the last second of that day in `display_tz` (a UTC
+/// date-time). On an all-day event a date-time `UNTIL` becomes the day of the last
+/// occurrence of `bounded`, the schedule the rule was written for: the day before
+/// `UNTIL`'s date when `UNTIL` falls earlier in the day than a timed `bounded` starts,
+/// as after a future split.
 fn fit_until(
     rule: RRule,
     schedule: &EventSchedule,
+    bounded: &EventSchedule,
     display_tz: &TimeZone,
 ) -> Result<RRule, StoreError> {
     let fitted = match (rule.until, schedule) {
@@ -220,11 +224,32 @@ fn fit_until(
             Until::Timestamp(end_of_day)
         }
         (Some(Until::Timestamp(ts)), EventSchedule::AllDay { .. }) => {
-            Until::Date(display_tz.to_datetime(ts).date())
+            let last_day = match bounded {
+                EventSchedule::Timed { dtstart, tz, .. } => last_day_until(ts, dtstart.time(), tz),
+                EventSchedule::AllDay { .. } => Some(display_tz.to_datetime(ts).date()),
+            }
+            .ok_or_else(|| {
+                StoreError::InvalidInput(format!("cannot resolve the last day before UNTIL {ts}"))
+            })?;
+            Until::Date(last_day)
         }
         _ => return Ok(rule),
     };
     Ok(rule.with_until(fitted))
+}
+
+/// The day of the last occurrence on or before `until` of a series starting at
+/// `start_time` in `tz`: `until`'s day when that day's start, resolved in `tz` as the
+/// rule expansion resolves it (a start in a DST gap moves later), is not after
+/// `until`, else the day before. `None` only when the day cannot be resolved.
+pub(crate) fn last_day_until(until: Timestamp, start_time: Time, tz: &TimeZone) -> Option<Date> {
+    let until_day = tz.to_datetime(until).date();
+    let start_that_day = tz.to_timestamp(until_day.to_datetime(start_time)).ok()?;
+    if start_that_day <= until {
+        Some(until_day)
+    } else {
+        until_day.yesterday().ok()
+    }
 }
 
 impl EventSchedule {
@@ -1603,7 +1628,7 @@ impl CalendarStore for InMemoryStore {
                             orig_rule.clone()
                         };
                         shift_single_byday(&mut rule, wd_shift);
-                        let rule = fit_until(rule, &new_schedule, display_tz)?;
+                        let rule = fit_until(rule, &new_schedule, &base_at_target, display_tz)?;
                         let s = rule.to_rrule_string();
                         (rule, s)
                     }
@@ -1763,8 +1788,12 @@ impl CalendarStore for InMemoryStore {
                     }
                     None => {
                         if let Some(rule) = candidate.rrule.clone() {
-                            let mut kept =
-                                fit_until(rule.clone(), &candidate.schedule, display_tz)?;
+                            let mut kept = fit_until(
+                                rule.clone(),
+                                &candidate.schedule,
+                                &state.events[idx].schedule,
+                                display_tz,
+                            )?;
                             shift_single_byday(&mut kept, wd_shift);
                             if kept != rule {
                                 candidate.recurrence = Some(kept.to_rrule_string());
