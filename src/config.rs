@@ -10,6 +10,7 @@ use crate::protocol::ErrorBody;
 #[derive(Debug, Default, Deserialize)]
 pub struct Config {
     pub host: Option<String>,
+    pub writes: Option<bool>,
 }
 
 pub fn config_path() -> Option<PathBuf> {
@@ -59,4 +60,9 @@ pub fn resolve_host() -> Result<Option<String>, ErrorBody> {
 
     let cfg = load()?;
     Ok(cfg.host.filter(|h| !h.is_empty()))
+}
+
+pub fn writes_enabled() -> Result<bool, ErrorBody> {
+    let cfg = load()?;
+    Ok(cfg.writes.unwrap_or(true))
 }

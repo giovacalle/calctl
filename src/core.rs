@@ -3,9 +3,20 @@ use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::dates::{format_timestamp_in_tz, parse_rfc3339, process_timezone};
+use crate::config;
+use crate::dates::{format_timestamp_in_tz, parse_iso_date, parse_rfc3339, process_timezone};
 use crate::protocol::{PROTOCOL_VERSION, Response};
-use crate::store::{Attendee, Availability, Calendar, CalendarStore, EventOccurrence, Organizer};
+use crate::rrule::RRule;
+use crate::store::{
+    Attendee, Availability, Calendar, CalendarStore, EventOccurrence, NewEvent, NewEventTiming,
+    Organizer, StoreError,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocketKind {
+    Read,
+    Write,
+}
 
 #[derive(Debug, Serialize)]
 struct EventJson {
@@ -363,7 +374,203 @@ fn handle_free(req_id: String, params: &Map<String, Value>, store: &dyn Calendar
     )
 }
 
-pub fn handle(line: &[u8], store: &dyn CalendarStore) -> Response {
+fn resolve_single_calendar<'a>(
+    query: &str,
+    calendars: &'a [Calendar],
+) -> Result<&'a Calendar, (&'static str, String)> {
+    if let Some(exact) = calendars.iter().find(|c| c.id == query) {
+        return Ok(exact);
+    }
+    let lower = query.to_lowercase();
+    let matches: Vec<&Calendar> = calendars
+        .iter()
+        .filter(|c| c.title.to_lowercase() == lower)
+        .collect();
+    match matches.as_slice() {
+        [] => Err(("not_found", format!("calendar not found: {query}"))),
+        [cal] => Ok(*cal),
+        _ => Err((
+            "invalid_input",
+            format!("ambiguous calendar title `{query}`; specify calendar id"),
+        )),
+    }
+}
+
+fn store_error_response(req_id: String, err: StoreError) -> Response {
+    match err {
+        StoreError::NotFound(msg) => Response::err(req_id, "not_found", msg),
+        StoreError::InvalidInput(msg) => Response::err(req_id, "invalid_input", msg),
+    }
+}
+
+fn parse_alarms_param(params: &Map<String, Value>) -> Result<Vec<i64>, String> {
+    match params.get("alarms") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(mins) = item.as_i64() else {
+                    return Err("`alarms` entries must be integers".to_string());
+                };
+                if mins < 0 {
+                    return Err(format!("alarm minutes must be >= 0, got {mins}"));
+                }
+                out.push(mins);
+            }
+            Ok(out)
+        }
+        Some(_) => Err("`alarms` must be an array of integers".to_string()),
+    }
+}
+
+fn parse_optional_string(params: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("`{key}` must be a string")),
+    }
+}
+
+fn handle_add(req_id: String, params: &Map<String, Value>, store: &dyn CalendarStore) -> Response {
+    let Some(calendar_query) = params.get("calendar").and_then(Value::as_str) else {
+        return Response::err(req_id, "invalid_input", "missing or non-string `calendar`");
+    };
+    let calendars = store.calendars();
+    let cal = match resolve_single_calendar(calendar_query, &calendars) {
+        Ok(c) => c,
+        Err((code, msg)) => return Response::err(req_id, code, msg),
+    };
+    if !cal.writable {
+        return Response::err(
+            req_id,
+            "invalid_input",
+            format!("calendar `{}` is read-only", cal.title),
+        );
+    }
+
+    let Some(title) = params.get("title").and_then(Value::as_str) else {
+        return Response::err(req_id, "invalid_input", "missing or non-string `title`");
+    };
+
+    let all_day = match params.get("all_day") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Response::err(req_id, "invalid_input", "`all_day` must be a boolean"),
+    };
+
+    let timing = if all_day {
+        let Some(start_raw) = params.get("start").and_then(Value::as_str) else {
+            return Response::err(req_id, "invalid_input", "missing or non-string `start`");
+        };
+        let start_date = match parse_iso_date(start_raw) {
+            Ok(d) => d,
+            Err(e) => {
+                return Response::err(req_id, "invalid_input", format!("invalid `start`: {e}"));
+            }
+        };
+        let end_date = match params.get("end") {
+            None | Some(Value::Null) => start_date,
+            Some(Value::String(s)) => match parse_iso_date(s) {
+                Ok(d) => d,
+                Err(e) => {
+                    return Response::err(req_id, "invalid_input", format!("invalid `end`: {e}"));
+                }
+            },
+            Some(_) => return Response::err(req_id, "invalid_input", "`end` must be a string"),
+        };
+        if end_date < start_date {
+            return Response::err(
+                req_id,
+                "invalid_input",
+                "invalid range: `end` date must be on or after `start` date",
+            );
+        }
+        let span = match start_date.until(end_date) {
+            Ok(s) => s,
+            Err(e) => {
+                return Response::err(req_id, "invalid_input", format!("invalid date span: {e}"));
+            }
+        };
+        let day_count = i64::from(span.get_days()) + 1;
+        NewEventTiming::AllDay {
+            start_date,
+            day_count,
+        }
+    } else {
+        let Some(start_raw) = params.get("start").and_then(Value::as_str) else {
+            return Response::err(req_id, "invalid_input", "missing or non-string `start`");
+        };
+        let Some(end_raw) = params.get("end").and_then(Value::as_str) else {
+            return Response::err(req_id, "invalid_input", "missing or non-string `end`");
+        };
+        let start = match parse_rfc3339(start_raw) {
+            Ok(ts) => ts,
+            Err(e) => {
+                return Response::err(req_id, "invalid_input", format!("invalid `start`: {e}"));
+            }
+        };
+        let end = match parse_rfc3339(end_raw) {
+            Ok(ts) => ts,
+            Err(e) => return Response::err(req_id, "invalid_input", format!("invalid `end`: {e}")),
+        };
+        if end <= start {
+            return Response::err(req_id, "invalid_input", "`end` must be after `start`");
+        }
+        NewEventTiming::Timed { start, end }
+    };
+
+    let location = match parse_optional_string(params, "location") {
+        Ok(v) => v,
+        Err(msg) => return Response::err(req_id, "invalid_input", msg),
+    };
+    let notes = match parse_optional_string(params, "notes") {
+        Ok(v) => v,
+        Err(msg) => return Response::err(req_id, "invalid_input", msg),
+    };
+    let url = match parse_optional_string(params, "url") {
+        Ok(v) => v,
+        Err(msg) => return Response::err(req_id, "invalid_input", msg),
+    };
+    let recurrence = match parse_optional_string(params, "repeat") {
+        Ok(Some(raw)) => {
+            if let Err(e) = RRule::parse(&raw) {
+                return Response::err(req_id, "invalid_input", e);
+            }
+            Some(raw)
+        }
+        Ok(None) => None,
+        Err(msg) => return Response::err(req_id, "invalid_input", msg),
+    };
+    let alarms = match parse_alarms_param(params) {
+        Ok(v) => v,
+        Err(msg) => return Response::err(req_id, "invalid_input", msg),
+    };
+
+    let tz = process_timezone();
+    let new_event = NewEvent {
+        calendar_id: cal.id.clone(),
+        title: title.to_string(),
+        timing,
+        location,
+        notes,
+        url,
+        recurrence,
+        alarms,
+    };
+
+    match store.create_event(new_event, &tz) {
+        Ok(occ) => {
+            let rendered = render_event(occ, &tz);
+            Response::ok(
+                req_id,
+                serde_json::to_value(rendered).expect("EventJson serialization cannot fail"),
+            )
+        }
+        Err(err) => store_error_response(req_id, err),
+    }
+}
+
+pub fn handle(line: &[u8], store: &dyn CalendarStore, socket: SocketKind) -> Response {
     let val: Value = match serde_json::from_slice(line) {
         Ok(val) => val,
         Err(e) => return Response::err("", "invalid_input", format!("invalid JSON request: {e}")),
@@ -414,12 +621,26 @@ pub fn handle(line: &[u8], store: &dyn CalendarStore) -> Response {
         Some(_) => return Response::err(id, "invalid_input", "field `params` must be an object"),
     };
 
+    if matches!(op, "add" | "update" | "delete") {
+        if socket == SocketKind::Read {
+            return Response::err(id, "invalid_input", "write op on read socket");
+        }
+        match config::writes_enabled() {
+            Ok(true) => {}
+            Ok(false) => {
+                return Response::err(id, "writes_disabled", "writes are disabled in config");
+            }
+            Err(err) => return Response::err(id, err.code, err.message),
+        }
+    }
+
     match op {
         "ping" => Response::ok(
             id,
             json!({
                 "daemon": env!("CARGO_PKG_VERSION"),
                 "protocol": PROTOCOL_VERSION,
+                "writes_enabled": config::writes_enabled().unwrap_or(false),
             }),
         ),
         "calendars" => Response::ok(
@@ -429,6 +650,7 @@ pub fn handle(line: &[u8], store: &dyn CalendarStore) -> Response {
         "events" => handle_events(id, params, store),
         "get" => handle_get(id, params, store),
         "free" => handle_free(id, params, store),
+        "add" => handle_add(id, params, store),
         other => Response::err(id, "invalid_input", format!("unknown op: {other}")),
     }
 }

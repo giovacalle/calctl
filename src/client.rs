@@ -39,7 +39,15 @@ fn socket_dir() -> Result<PathBuf, ErrorBody> {
 }
 
 pub fn send_read(op: &str, params: Value) -> Result<Value, ErrorBody> {
-    let sock_path = socket_dir()?.join("read.sock");
+    send("read.sock", op, params)
+}
+
+pub fn send_write(op: &str, params: Value) -> Result<Value, ErrorBody> {
+    send("write.sock", op, params)
+}
+
+fn send(socket_name: &str, op: &str, params: Value) -> Result<Value, ErrorBody> {
+    let sock_path = socket_dir()?.join(socket_name);
     let mut stream = UnixStream::connect(&sock_path).map_err(|e| {
         ErrorBody::new(
             "daemon_unavailable",

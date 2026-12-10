@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 
-use crate::core;
+use crate::core::{self, SocketKind};
 use crate::protocol::{ErrorBody, MAX_REQUEST_BYTES, Response};
 use crate::store::CalendarStore;
 
@@ -45,7 +45,7 @@ fn write_response(writer: &mut BufWriter<UnixStream>, response: &Response) -> st
     writer.flush()
 }
 
-fn handle_connection(stream: UnixStream, store: &dyn CalendarStore) {
+fn handle_connection(stream: UnixStream, store: &dyn CalendarStore, socket: SocketKind) {
     let Ok(read_stream) = stream.try_clone() else {
         return;
     };
@@ -70,7 +70,7 @@ fn handle_connection(stream: UnixStream, store: &dyn CalendarStore) {
             if buf.ends_with(b"\r") {
                 buf.pop();
             }
-            let response = core::handle(&buf, store);
+            let response = core::handle(&buf, store, socket);
             if write_response(&mut writer, &response).is_err() {
                 break;
             }
@@ -87,21 +87,21 @@ fn handle_connection(stream: UnixStream, store: &dyn CalendarStore) {
             if buf.ends_with(b"\r") {
                 buf.pop();
             }
-            let response = core::handle(&buf, store);
+            let response = core::handle(&buf, store, socket);
             let _ = write_response(&mut writer, &response);
             break;
         }
     }
 }
 
-fn accept_loop(listener: UnixListener, store: Arc<dyn CalendarStore>) {
+fn accept_loop(listener: UnixListener, store: Arc<dyn CalendarStore>, socket: SocketKind) {
     for incoming in listener.incoming() {
         let Ok(stream) = incoming else {
             continue;
         };
         let store = Arc::clone(&store);
         let _ = thread::Builder::new().spawn(move || {
-            handle_connection(stream, store.as_ref());
+            handle_connection(stream, store.as_ref(), socket);
         });
     }
 }
@@ -131,7 +131,7 @@ pub fn serve(socket_dir: &Path, store: Arc<dyn CalendarStore>) -> Result<(), Err
     let write_store = Arc::clone(&store);
     let write_thread = thread::Builder::new()
         .name("calctl-write-accept".to_string())
-        .spawn(move || accept_loop(write_listener, write_store))
+        .spawn(move || accept_loop(write_listener, write_store, SocketKind::Write))
         .map_err(|e| {
             ErrorBody::new(
                 "daemon_unavailable",
@@ -139,7 +139,7 @@ pub fn serve(socket_dir: &Path, store: Arc<dyn CalendarStore>) -> Result<(), Err
             )
         })?;
 
-    accept_loop(read_listener, store);
+    accept_loop(read_listener, store, SocketKind::Read);
     let _ = write_thread.join();
     Ok(())
 }

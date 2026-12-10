@@ -18,7 +18,8 @@ use clap::{Parser, Subcommand, error::ErrorKind};
 use serde_json::{Value, json};
 
 use crate::dates::{
-    format_timestamp_in_tz, parse_date_input, parse_duration, process_timezone, today_in,
+    format_timestamp_in_tz, parse_civil_date, parse_date_input, parse_duration, process_timezone,
+    today_in,
 };
 use crate::protocol::{ErrorBody, ErrorEnvelope, exit_code};
 use crate::store::InMemoryStore;
@@ -82,6 +83,42 @@ enum Command {
         /// Treat all-day events as busy
         #[arg(long)]
         all_day_blocks: bool,
+    },
+    /// Create a new event
+    Add {
+        /// Target calendar id or title
+        #[arg(long)]
+        calendar: String,
+        /// Event title
+        #[arg(long)]
+        title: String,
+        /// Event start (ISO-8601, today, tomorrow, +Nd; date-only for --all-day)
+        #[arg(long)]
+        start: String,
+        /// Event end (ISO-8601; inclusive date for --all-day)
+        #[arg(long, conflicts_with = "duration")]
+        end: Option<String>,
+        /// Event duration (e.g. 30m, 1h, PT1H)
+        #[arg(long, conflicts_with = "end", allow_hyphen_values = true)]
+        duration: Option<String>,
+        /// Create an all-day event
+        #[arg(long)]
+        all_day: bool,
+        /// Event location
+        #[arg(long)]
+        location: Option<String>,
+        /// Event notes
+        #[arg(long)]
+        notes: Option<String>,
+        /// Event URL
+        #[arg(long)]
+        url: Option<String>,
+        /// Alarm in minutes before start (repeatable)
+        #[arg(long = "alarm", allow_hyphen_values = true)]
+        alarms: Vec<i64>,
+        /// Recurrence rule (RRULE without `RRULE:` prefix)
+        #[arg(long)]
+        repeat: Option<String>,
     },
     /// Manage the local daemon
     Daemon {
@@ -309,6 +346,90 @@ fn run(command: Command) -> Result<Option<Value>, ErrorBody> {
                 "all_day_blocks": all_day_blocks,
             });
             client::send_read("free", params).map(Some)
+        }
+        Command::Add {
+            calendar,
+            title,
+            start,
+            end,
+            duration,
+            all_day,
+            location,
+            notes,
+            url,
+            alarms,
+            repeat,
+        } => {
+            let tz = process_timezone();
+            let today = today_in(&tz);
+
+            let (start_param, end_param) = if all_day {
+                if duration.is_some() {
+                    return Err(ErrorBody::new(
+                        "invalid_input",
+                        "`--duration` cannot be used with `--all-day`",
+                    ));
+                }
+                let start_date = parse_civil_date(&start, today)
+                    .map_err(|e| ErrorBody::new("invalid_input", e))?;
+                let end_date = match end {
+                    Some(raw) => parse_civil_date(&raw, today)
+                        .map_err(|e| ErrorBody::new("invalid_input", e))?,
+                    None => start_date,
+                };
+                if end_date < start_date {
+                    return Err(ErrorBody::new(
+                        "invalid_input",
+                        "`--end` date must be on or after `--start` date",
+                    ));
+                }
+                (start_date.to_string(), end_date.to_string())
+            } else {
+                let start_ts = parse_date_input(&start, &tz, today, false)
+                    .map_err(|e| ErrorBody::new("invalid_input", e))?;
+                let end_ts = match (end, duration) {
+                    (Some(raw_end), None) => parse_date_input(&raw_end, &tz, today, false)
+                        .map_err(|e| ErrorBody::new("invalid_input", e))?,
+                    (None, Some(raw_dur)) => {
+                        let dur = parse_duration(&raw_dur)
+                            .map_err(|e| ErrorBody::new("invalid_input", e))?;
+                        start_ts.checked_add(dur).map_err(|e| {
+                            ErrorBody::new("invalid_input", format!("event end out of range: {e}"))
+                        })?
+                    }
+                    (None, None) => {
+                        return Err(ErrorBody::new(
+                            "invalid_input",
+                            "timed event requires either `--end` or `--duration`",
+                        ));
+                    }
+                    (Some(_), Some(_)) => unreachable!("clap enforces --end/--duration conflict"),
+                };
+                if end_ts <= start_ts {
+                    return Err(ErrorBody::new(
+                        "invalid_input",
+                        "`--end` must be after `--start`",
+                    ));
+                }
+                (
+                    format_timestamp_in_tz(start_ts, &tz),
+                    format_timestamp_in_tz(end_ts, &tz),
+                )
+            };
+
+            let params = json!({
+                "calendar": calendar,
+                "title": title,
+                "all_day": all_day,
+                "start": start_param,
+                "end": end_param,
+                "location": location,
+                "notes": notes,
+                "url": url,
+                "alarms": alarms,
+                "repeat": repeat,
+            });
+            client::send_write("add", params).map(Some)
         }
         Command::Daemon {
             command: DaemonCommand::Serve { socket_dir },

@@ -69,6 +69,46 @@ pub fn parse_rfc3339(input: &str) -> Result<Timestamp, String> {
     Timestamp::from_str(input).map_err(|e| format!("invalid timestamp `{input}`: {e}"))
 }
 
+/// Parses a strict `YYYY-MM-DD` civil date.
+pub fn parse_iso_date(input: &str) -> Result<Date, String> {
+    if !is_yyyy_mm_dd(input) {
+        return Err(format!("invalid date `{input}` (expected YYYY-MM-DD)"));
+    }
+    Date::from_str(input).map_err(|e| format!("invalid date `{input}`: {e}"))
+}
+
+/// Parses a date-only CLI input (`today`, `tomorrow`, `+Nd`, or `YYYY-MM-DD`).
+pub fn parse_civil_date(input: &str, today: Date) -> Result<Date, String> {
+    if input.is_empty() {
+        return Err("empty date value".to_string());
+    }
+    if input == "today" {
+        return Ok(today);
+    }
+    if input == "tomorrow" {
+        return today
+            .tomorrow()
+            .map_err(|e| format!("date overflow for tomorrow: {e}"));
+    }
+    if let Some(rest) = input.strip_prefix('+').and_then(|s| s.strip_suffix('d')) {
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid relative date `{input}`"));
+        }
+        let days: i64 = rest
+            .parse()
+            .map_err(|e| format!("invalid day offset `{input}`: {e}"))?;
+        return today
+            .checked_add(Span::new().days(days))
+            .map_err(|e| format!("date out of range for `{input}`: {e}"));
+    }
+    if is_yyyy_mm_dd(input) {
+        return Date::from_str(input).map_err(|e| format!("invalid date `{input}`: {e}"));
+    }
+    Err(format!(
+        "invalid date-only value `{input}` (expected YYYY-MM-DD, today, tomorrow, or +Nd)"
+    ))
+}
+
 /// Parses a CLI date/time input (`today`, `tomorrow`, `+Nd`, `YYYY-MM-DD`,
 /// `YYYY-MM-DDTHH:MM[:SS]`, or ISO-8601 with `Z`/offset) in `tz`.
 ///
@@ -272,5 +312,25 @@ mod tests {
                 "expected error for duration `{bad}`"
             );
         }
+    }
+
+    #[test]
+    fn parse_civil_date_accepts_date_only_and_rejects_datetimes() {
+        let today = Date::constant(2030, 1, 8);
+        assert_eq!(parse_civil_date("today", today).unwrap(), today);
+        assert_eq!(
+            parse_civil_date("tomorrow", today).unwrap(),
+            Date::constant(2030, 1, 9)
+        );
+        assert_eq!(
+            parse_civil_date("+3d", today).unwrap(),
+            Date::constant(2030, 1, 11)
+        );
+        assert_eq!(
+            parse_civil_date("2030-02-01", today).unwrap(),
+            Date::constant(2030, 2, 1)
+        );
+        assert!(parse_civil_date("2030-02-01T12:00", today).is_err());
+        assert!(parse_civil_date("2030-13-01", today).is_err());
     }
 }
