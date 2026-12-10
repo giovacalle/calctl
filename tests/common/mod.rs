@@ -28,6 +28,9 @@ impl Daemon {
         let mut cmd = Command::new(BIN);
         cmd.args(["daemon", "serve", "--socket-dir"])
             .arg(dir.path())
+            .env_remove("CALCTL_HOST")
+            .env_remove("CALCTL_SSH")
+            .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         for (k, v) in envs {
@@ -41,6 +44,9 @@ impl Daemon {
         let dir = temp_socket_dir();
         let child = Command::new(BIN)
             .args(["daemon", "serve"])
+            .env_remove("CALCTL_HOST")
+            .env_remove("CALCTL_SSH")
+            .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
             .env("CALCTL_SOCKET", dir.path())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -131,8 +137,13 @@ pub fn run_calctl(args: &[&str], socket_dir: &Path) -> Output {
 }
 
 pub fn run_calctl_env(args: &[&str], socket_dir: &Path, envs: &[(&str, &str)]) -> Output {
+    let xdg_dir = temp_socket_dir();
     let mut cmd = Command::new(BIN);
-    cmd.args(args).env("CALCTL_SOCKET", socket_dir);
+    cmd.args(args)
+        .env_remove("CALCTL_HOST")
+        .env_remove("CALCTL_SSH")
+        .env("XDG_CONFIG_HOME", xdg_dir.path())
+        .env("CALCTL_SOCKET", socket_dir);
     for (k, v) in envs {
         cmd.env(k, v);
     }

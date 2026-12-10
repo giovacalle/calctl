@@ -1,11 +1,14 @@
 mod client;
+mod config;
 mod core;
 mod daemon;
 mod dates;
 mod protocol;
+mod remote;
 mod rrule;
 mod store;
 
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -252,6 +255,20 @@ fn run(command: Command) -> Result<Option<Value>, ErrorBody> {
 }
 
 fn main() -> ExitCode {
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if !remote::should_handle_locally(&raw_args) {
+        match config::resolve_host() {
+            Ok(Some(host)) => {
+                return match remote::exec(&host, &raw_args) {
+                    Ok(code) => code,
+                    Err(error) => print_error(error),
+                };
+            }
+            Ok(None) => {}
+            Err(error) => return print_error(error),
+        }
+    }
+
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => match err.kind() {
