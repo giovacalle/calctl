@@ -736,6 +736,239 @@ fn switching_all_day_keeps_until_rendering_in_step(h: &Harness) {
             .map(|d| json!(h.fmt_local(2030, 4, d, 1, 0, 0)))
             .collect::<Vec<_>>()
     );
+    // The original keeps the days before the split.
+    assert_all_day_april_days(h, series_id, 1..=2, "FREQ=DAILY;UNTIL=20300402");
+}
+
+/// Lists the occurrences of `series_id` between 2030-03-30 and 2030-04-12 in the
+/// harness calendar.
+fn april_2030_occurrences(h: &Harness, series_id: &str) -> Vec<Value> {
+    let events = h.run_json(&[
+        "events",
+        "--from",
+        "2030-03-30",
+        "--to",
+        "2030-04-12",
+        "--calendar",
+        h.calendar_id(),
+    ]);
+    events
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["series_id"] == series_id)
+        .cloned()
+        .collect()
+}
+
+/// Asserts that `series_id` has exactly the all-day occurrences on April `days` of 2030,
+/// each rendering `recurrence`.
+fn assert_all_day_april_days(
+    h: &Harness,
+    series_id: &str,
+    days: std::ops::RangeInclusive<i8>,
+    recurrence: &str,
+) {
+    let occs = april_2030_occurrences(h, series_id);
+    let starts: Vec<Value> = occs.iter().map(|e| e["start"].clone()).collect();
+    let expected: Vec<Value> = days
+        .map(|d| json!(h.fmt_local(2030, 4, d, 0, 0, 0)))
+        .collect();
+    assert_eq!(starts, expected, "all-day occurrences of {series_id}");
+    for occ in &occs {
+        assert_eq!(occ["all_day"], true, "{occ}");
+        assert_eq!(occ["recurrence"], recurrence, "{occ}");
+    }
+}
+
+/// Asserts that `series_id` has exactly the timed occurrences at `hour`:00 local on
+/// April `days` of 2030, each rendering `recurrence`.
+fn assert_timed_april_days(
+    h: &Harness,
+    series_id: &str,
+    days: std::ops::RangeInclusive<i8>,
+    hour: i8,
+    recurrence: &str,
+) {
+    let occs = april_2030_occurrences(h, series_id);
+    let starts: Vec<Value> = occs.iter().map(|e| e["start"].clone()).collect();
+    let expected: Vec<Value> = days
+        .map(|d| json!(h.fmt_local(2030, 4, d, hour, 0, 0)))
+        .collect();
+    assert_eq!(starts, expected, "timed occurrences of {series_id}");
+    for occ in &occs {
+        assert_eq!(occ["all_day"], false, "{occ}");
+        assert_eq!(occ["recurrence"], recurrence, "{occ}");
+    }
+}
+
+fn add_all_day_daily_until_april_5(h: &Harness) -> String {
+    let daily = h.run_json(&[
+        "add",
+        "--calendar",
+        h.calendar_id(),
+        "--title",
+        "Daily until",
+        "--all-day",
+        "--start",
+        "2030-04-01",
+        "--repeat",
+        "FREQ=DAILY;UNTIL=20300405",
+    ]);
+    assert_eq!(daily["recurrence"], "FREQ=DAILY;UNTIL=20300405");
+    daily["series_id"].as_str().expect("series_id").to_string()
+}
+
+/// Issue #21, bug 1: a future split of a date-bounded all-day series keeps the last day
+/// on the tail.
+fn future_split_of_all_day_series_keeps_last_day(h: &Harness) {
+    let series_id = add_all_day_daily_until_april_5(h);
+    let third_id = format!("{series_id}@{}", h.local_ts(2030, 4, 3, 0, 0, 0));
+
+    let tail = h.run_json(&["update", &third_id, "--span", "future", "--title", "T"]);
+    assert_eq!(tail["recurrence"], "FREQ=DAILY;UNTIL=20300405");
+    let tail_id = tail["series_id"].as_str().expect("tail series_id");
+    assert_ne!(tail_id, series_id);
+
+    assert_all_day_april_days(h, &series_id, 1..=2, "FREQ=DAILY;UNTIL=20300402");
+    assert_all_day_april_days(h, tail_id, 3..=5, "FREQ=DAILY;UNTIL=20300405");
+}
+
+/// Issue #21, bug 2: a future split that makes the tail of an all-day series timed
+/// keeps every day before the split on the original series.
+fn future_split_to_timed_keeps_original_days(h: &Harness) {
+    let series_id = add_all_day_daily_until_april_5(h);
+    let third_id = format!("{series_id}@{}", h.local_ts(2030, 4, 3, 0, 0, 0));
+
+    let tail = h.run_json(&[
+        "update",
+        &third_id,
+        "--span",
+        "future",
+        "--all-day",
+        "false",
+        "--start",
+        "2030-04-03T09:00",
+        "--duration",
+        "30m",
+    ]);
+    let timed_until = format!(
+        "FREQ=DAILY;UNTIL={}",
+        utc_rrule_stamp(h.local_ts(2030, 4, 5, 23, 59, 59))
+    );
+    assert_eq!(tail["recurrence"], timed_until);
+    let tail_id = tail["series_id"].as_str().expect("tail series_id");
+    assert_ne!(tail_id, series_id);
+
+    assert_all_day_april_days(h, &series_id, 1..=2, "FREQ=DAILY;UNTIL=20300402");
+    assert_timed_april_days(h, tail_id, 3..=5, 9, &timed_until);
+
+    // The same split of an open-ended series.
+    let open = h.run_json(&[
+        "add",
+        "--calendar",
+        h.calendar_id(),
+        "--title",
+        "Daily open",
+        "--all-day",
+        "--start",
+        "2030-04-01",
+        "--repeat",
+        "FREQ=DAILY",
+    ]);
+    let open_id = open["series_id"].as_str().expect("series_id");
+    let open_third = format!("{open_id}@{}", h.local_ts(2030, 4, 3, 0, 0, 0));
+    let open_tail = h.run_json(&[
+        "update",
+        &open_third,
+        "--span",
+        "future",
+        "--all-day",
+        "false",
+        "--start",
+        "2030-04-03T09:00",
+        "--duration",
+        "30m",
+    ]);
+    assert_eq!(open_tail["recurrence"], "FREQ=DAILY");
+    assert_all_day_april_days(h, open_id, 1..=2, "FREQ=DAILY;UNTIL=20300402");
+    let open_tail_id = open_tail["series_id"].as_str().expect("tail series_id");
+    let open_tail_starts: Vec<Value> = april_2030_occurrences(h, open_tail_id)
+        .iter()
+        .map(|e| e["start"].clone())
+        .collect();
+    assert_eq!(
+        open_tail_starts.first(),
+        Some(&json!(h.fmt_local(2030, 4, 3, 9, 0, 0)))
+    );
+}
+
+/// Adds a timed daily series at 09:00 from 1 to 10 April 2030 and splits it at
+/// 6 April with `--span future`, returning the first part's series id. The first part
+/// ends 1 s before the split occurrence, earlier in the day than its start time.
+fn add_timed_daily_split_at_april_6(h: &Harness, title: &str) -> String {
+    let daily = h.run_json(&[
+        "add",
+        "--calendar",
+        h.calendar_id(),
+        "--title",
+        title,
+        "--start",
+        "2030-04-01T09:00",
+        "--duration",
+        "30m",
+        "--repeat",
+        "FREQ=DAILY;UNTIL=20300410",
+    ]);
+    let series_id = daily["series_id"].as_str().expect("series_id").to_string();
+    let sixth_id = format!("{series_id}@{}", h.local_ts(2030, 4, 6, 9, 0, 0));
+    let tail = h.run_json(&["update", &sixth_id, "--span", "future", "--title", "Tail"]);
+    let tail_id = tail["series_id"].as_str().expect("tail series_id");
+    assert_ne!(tail_id, series_id);
+    let first_part_until = format!(
+        "FREQ=DAILY;UNTIL={}",
+        utc_rrule_stamp(h.local_ts(2030, 4, 6, 8, 59, 59))
+    );
+    assert_timed_april_days(h, &series_id, 1..=5, 9, &first_part_until);
+    let tail_until = format!(
+        "FREQ=DAILY;UNTIL={}",
+        utc_rrule_stamp(h.local_ts(2030, 4, 10, 23, 59, 59))
+    );
+    assert_timed_april_days(h, tail_id, 6..=10, 9, &tail_until);
+    series_id
+}
+
+/// Issue #21, bug 3: switching a timed series to all-day keeps its last day when
+/// `UNTIL`'s time of day is earlier than the occurrences' start time, as after a
+/// future split.
+fn timed_to_all_day_switch_keeps_last_day_after_split(h: &Harness) {
+    let series_id = add_timed_daily_split_at_april_6(h, "Switch all");
+    let all_day = h.run_json(&["update", &series_id, "--span", "all", "--all-day"]);
+    assert_eq!(all_day["recurrence"], "FREQ=DAILY;UNTIL=20300405");
+    assert_all_day_april_days(h, &series_id, 1..=5, "FREQ=DAILY;UNTIL=20300405");
+
+    // A future split that makes the tail all-day fits the tail's UNTIL the same way.
+    let series_id = add_timed_daily_split_at_april_6(h, "Switch future");
+    let fourth_id = format!("{series_id}@{}", h.local_ts(2030, 4, 4, 9, 0, 0));
+    let all_day_tail = h.run_json(&[
+        "update",
+        &fourth_id,
+        "--span",
+        "future",
+        "--all-day",
+        "--start",
+        "2030-04-04",
+    ]);
+    assert_eq!(all_day_tail["recurrence"], "FREQ=DAILY;UNTIL=20300405");
+    let all_day_tail_id = all_day_tail["series_id"]
+        .as_str()
+        .expect("all-day tail series_id");
+    assert_all_day_april_days(h, all_day_tail_id, 4..=5, "FREQ=DAILY;UNTIL=20300405");
+    let first_part_until = format!(
+        "FREQ=DAILY;UNTIL={}",
+        utc_rrule_stamp(h.local_ts(2030, 4, 4, 8, 59, 59))
+    );
+    assert_timed_april_days(h, &series_id, 1..=3, 9, &first_part_until);
 }
 
 fn update_span_all_changes_series(h: &Harness) {
@@ -1347,6 +1580,9 @@ seam2_test!(update_span_future_changes_tail);
 seam2_test!(update_span_future_on_open_ended_weekly_keeps_byday);
 seam2_test!(update_span_all_changes_series);
 seam2_test!(switching_all_day_keeps_until_rendering_in_step);
+seam2_test!(future_split_of_all_day_series_keeps_last_day);
+seam2_test!(future_split_to_timed_keeps_original_days);
+seam2_test!(timed_to_all_day_switch_keeps_last_day_after_split);
 seam2_test!(delete_span_this_future_all);
 seam2_test!(ambiguous_bare_series_id_exits_14);
 seam2_test!(unknown_id_write_exits_12);
