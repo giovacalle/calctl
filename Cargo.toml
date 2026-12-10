@@ -9,5 +9,14 @@ clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+libc = "0.2"
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFBase", "CFCGTypes", "CFString", "std"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGColor", "CGColorSpace", "std"] }
+objc2-event-kit = { version = "0.3", default-features = false, features = ["EKCalendar", "EKEventStore", "EKObject", "EKSource", "EKTypes", "block2", "objc2-core-graphics", "std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSError", "NSObjCRuntime", "NSPort", "NSRunLoop", "NSString", "std"] }
+
 [dev-dependencies]
 tempfile = "3"

@@ -1,6 +1,10 @@
 mod client;
 mod core;
 mod daemon;
+#[cfg(target_os = "macos")]
+mod eventkit;
+#[cfg(target_os = "macos")]
+mod launchd;
 mod protocol;
 mod store;
 
@@ -49,6 +53,10 @@ enum DaemonCommand {
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         idle_timeout: Option<u64>,
     },
+    /// Run as a launchd socket-activated EventKit daemon (internal)
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    Agent,
 }
 
 fn print_json(value: &Value) {
@@ -102,6 +110,13 @@ fn run(command: Command) -> Result<Option<Value>, ErrorBody> {
         } => {
             let store = Arc::new(InMemoryStore::seeded());
             daemon::serve(&socket_dir, store, idle_timeout.map(Duration::from_secs))?;
+            Ok(None)
+        }
+        #[cfg(target_os = "macos")]
+        Command::Daemon {
+            command: DaemonCommand::Agent,
+        } => {
+            launchd::run_agent()?;
             Ok(None)
         }
     }

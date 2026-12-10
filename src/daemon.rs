@@ -24,21 +24,87 @@ struct LogLine<'a> {
     outcome: &'a str,
 }
 
-fn log_event(op: &'static str, elapsed: Duration, outcome: &str) {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-    let entry = LogLine {
-        ts,
-        op,
-        ms,
-        outcome,
-    };
-    let line = serde_json::to_string(&entry).expect("log line serialization cannot fail");
-    let mut err = io::stderr().lock();
-    let _ = writeln!(err, "{line}");
+pub enum LogSink {
+    Stderr,
+    #[cfg(target_os = "macos")]
+    File(Mutex<fs::File>),
+}
+
+impl LogSink {
+    #[cfg(target_os = "macos")]
+    pub fn open_file(path: &Path) -> Result<Self, ErrorBody> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        if let Some(parent) = path.parent()
+            && !parent.exists()
+        {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| {
+                    ErrorBody::new(
+                        "daemon_unavailable",
+                        format!("failed to create log directory {}: {e}", parent.display()),
+                    )
+                })?;
+        }
+
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| {
+                ErrorBody::new(
+                    "daemon_unavailable",
+                    format!("failed to open daemon log {}: {e}", path.display()),
+                )
+            })?;
+        let _ = fs::set_permissions(path, Permissions::from_mode(0o600));
+        Ok(Self::File(Mutex::new(file)))
+    }
+
+    fn log_event(&self, op: &'static str, elapsed: Duration, outcome: &str) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        let entry = LogLine {
+            ts,
+            op,
+            ms,
+            outcome,
+        };
+        let line = serde_json::to_string(&entry).expect("log line serialization cannot fail");
+        match self {
+            Self::Stderr => {
+                let mut err = io::stderr().lock();
+                let _ = writeln!(err, "{line}");
+            }
+            #[cfg(target_os = "macos")]
+            Self::File(file) => {
+                let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = writeln!(f, "{line}");
+                let _ = f.flush();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn verify_peer_uid(stream: &UnixStream) -> bool {
+    use std::os::unix::io::AsRawFd;
+
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+    if rc != 0 {
+        return false;
+    }
+    let my_euid = unsafe { libc::geteuid() };
+    euid == my_euid
 }
 
 fn response_outcome(response: &Response) -> &str {
@@ -141,8 +207,15 @@ fn handle_connection(
     stream: UnixStream,
     store: &dyn CalendarStore,
     activity: &ActivityTracker,
+    logger: &LogSink,
     read_timeout: Duration,
 ) {
+    #[cfg(target_os = "macos")]
+    if !verify_peer_uid(&stream) {
+        logger.log_event("connect", Duration::ZERO, "peer_rejected");
+        return;
+    }
+
     let _ = stream.set_read_timeout(Some(read_timeout));
     let Ok(read_stream) = stream.try_clone() else {
         return;
@@ -173,7 +246,7 @@ fn handle_connection(
             let (op, response) = core::handle(&buf, store);
             let outcome = response_outcome(&response);
             let write_res = write_response(&mut writer, &response);
-            log_event(op, started.elapsed(), outcome);
+            logger.log_event(op, started.elapsed(), outcome);
             activity.touch();
             if write_res.is_err() {
                 break;
@@ -186,7 +259,7 @@ fn handle_connection(
             );
             let _ = write_response(&mut writer, &response);
             let _ = writer.get_ref().shutdown(Shutdown::Write);
-            log_event("invalid", started.elapsed(), "invalid_input");
+            logger.log_event("invalid", started.elapsed(), "invalid_input");
             activity.touch();
             break;
         } else {
@@ -196,7 +269,7 @@ fn handle_connection(
             let (op, response) = core::handle(&buf, store);
             let outcome = response_outcome(&response);
             let _ = write_response(&mut writer, &response);
-            log_event(op, started.elapsed(), outcome);
+            logger.log_event(op, started.elapsed(), outcome);
             activity.touch();
             break;
         }
@@ -207,6 +280,7 @@ fn accept_loop(
     listener: UnixListener,
     store: Arc<dyn CalendarStore>,
     activity: Arc<ActivityTracker>,
+    logger: Arc<LogSink>,
     read_timeout: Duration,
 ) {
     for incoming in listener.incoming() {
@@ -216,9 +290,16 @@ fn accept_loop(
         let guard = activity.enter();
         let store = Arc::clone(&store);
         let activity_ref = Arc::clone(&activity);
+        let logger_ref = Arc::clone(&logger);
         let _ = thread::Builder::new().spawn(move || {
             let _guard = guard;
-            handle_connection(stream, store.as_ref(), &activity_ref, read_timeout);
+            handle_connection(
+                stream,
+                store.as_ref(),
+                &activity_ref,
+                logger_ref.as_ref(),
+                read_timeout,
+            );
         });
     }
 }
@@ -228,6 +309,7 @@ pub fn spawn_listeners(
     write_listener: UnixListener,
     store: Arc<dyn CalendarStore>,
     idle_timeout: Option<Duration>,
+    logger: Arc<LogSink>,
 ) -> Result<Vec<JoinHandle<()>>, ErrorBody> {
     let activity = Arc::new(ActivityTracker::new());
     let read_timeout = idle_timeout.map_or(DEFAULT_READ_TIMEOUT, |t| {
@@ -257,9 +339,18 @@ pub fn spawn_listeners(
 
     let write_store = Arc::clone(&store);
     let write_activity = Arc::clone(&activity);
+    let write_logger = Arc::clone(&logger);
     let write_thread = thread::Builder::new()
         .name("calctl-write-accept".to_string())
-        .spawn(move || accept_loop(write_listener, write_store, write_activity, read_timeout))
+        .spawn(move || {
+            accept_loop(
+                write_listener,
+                write_store,
+                write_activity,
+                write_logger,
+                read_timeout,
+            )
+        })
         .map_err(|e| {
             ErrorBody::new(
                 "daemon_unavailable",
@@ -269,7 +360,7 @@ pub fn spawn_listeners(
 
     let read_thread = thread::Builder::new()
         .name("calctl-read-accept".to_string())
-        .spawn(move || accept_loop(read_listener, store, activity, read_timeout))
+        .spawn(move || accept_loop(read_listener, store, activity, logger, read_timeout))
         .map_err(|e| {
             ErrorBody::new(
                 "daemon_unavailable",
@@ -306,7 +397,13 @@ pub fn serve(
     let read_listener = bind_socket(&socket_dir.join("read.sock"))?;
     let write_listener = bind_socket(&socket_dir.join("write.sock"))?;
 
-    let handles = spawn_listeners(read_listener, write_listener, store, idle_timeout)?;
+    let handles = spawn_listeners(
+        read_listener,
+        write_listener,
+        store,
+        idle_timeout,
+        Arc::new(LogSink::Stderr),
+    )?;
     for handle in handles {
         let _ = handle.join();
     }
