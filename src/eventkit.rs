@@ -359,11 +359,7 @@ fn format_int_list(vals: &[NSInteger]) -> String {
         .join(",")
 }
 
-fn ek_rule_to_rrule_string(
-    rule: &EKRecurrenceRule,
-    all_day: bool,
-    display_tz: &TimeZone,
-) -> Option<String> {
+fn ek_rule_to_rrule_string(rule: &EKRecurrenceRule, all_day: bool) -> Option<String> {
     let freq_str = match unsafe { rule.frequency() } {
         EKRecurrenceFrequency::Daily => "DAILY",
         EKRecurrenceFrequency::Weekly => "WEEKLY",
@@ -434,7 +430,9 @@ fn ek_rule_to_rrule_string(
         } else if let Some(end_date) = unsafe { end.endDate() } {
             let ts = nsdate_to_timestamp(&end_date).ok()?;
             if all_day {
-                let d = display_tz.to_datetime(ts).date();
+                // EventKit keeps an all-day series' end as the floating end of the
+                // last day (23:59:59 read as UTC), whatever zone it was written in.
+                let d = TimeZone::UTC.to_datetime(ts).date();
                 parts.push(format!(
                     "UNTIL={:04}{:02}{:02}",
                     d.year(),
@@ -470,12 +468,8 @@ fn ek_rule_to_rrule_string(
 /// Values EventKit should never hold are dropped while rendering rather than
 /// rejected: zero or out-of-range list entries, and a `firstDayOfTheWeek` outside
 /// `0..=7`, which counts as the default week start.
-fn ek_rule_to_v1_rrule(
-    rule: &EKRecurrenceRule,
-    all_day: bool,
-    display_tz: &TimeZone,
-) -> Option<RRule> {
-    let raw = ek_rule_to_rrule_string(rule, all_day, display_tz)?;
+fn ek_rule_to_v1_rrule(rule: &EKRecurrenceRule, all_day: bool) -> Option<RRule> {
+    let raw = ek_rule_to_rrule_string(rule, all_day)?;
     RRule::parse(&raw).ok()
 }
 
@@ -600,7 +594,7 @@ fn plan_future_ek_rule(
 
             let end_override = if has_count {
                 let all_day = matches!(master_sched, EkSchedule::AllDay { .. });
-                let Some(v1_rule) = ek_rule_to_v1_rrule(orig, all_day, display_tz) else {
+                let Some(v1_rule) = ek_rule_to_v1_rrule(orig, all_day) else {
                     return Err(StoreError::InvalidInput(
                         "cannot split COUNT-bounded recurrence rule outside the supported RRULE subset; specify `--repeat` explicitly"
                             .to_string(),
@@ -778,7 +772,7 @@ fn ek_event_to_occurrence(
             .to_vec()
             .into_iter()
             .next()
-            .and_then(|rule| ek_rule_to_rrule_string(&rule, all_day, display_tz))
+            .and_then(|rule| ek_rule_to_rrule_string(&rule, all_day))
     });
     if recurrence.is_none() && unsafe { ev.isDetached() } {
         let ns_id = NSString::from_str(&series_id);
@@ -788,7 +782,7 @@ fn ek_event_to_occurrence(
                     .to_vec()
                     .into_iter()
                     .next()
-                    .and_then(|rule| ek_rule_to_rrule_string(&rule, all_day, display_tz))
+                    .and_then(|rule| ek_rule_to_rrule_string(&rule, all_day))
             });
         }
     }
@@ -1798,7 +1792,7 @@ impl CalendarStore for EventKitStore {
                                 let expected_all_day =
                                     matches!(new_sched, EkSchedule::AllDay { .. });
                                 let expected_str =
-                                    ek_rule_to_rrule_string(ek_rule, expected_all_day, display_tz);
+                                    ek_rule_to_rrule_string(ek_rule, expected_all_day);
                                 let fresh_copy = clone_ek_rule_with(ek_rule, None, None)?;
                                 Some((expected_str, fresh_copy))
                             }
@@ -1834,7 +1828,7 @@ impl CalendarStore for EventKitStore {
                                 let actual_str =
                                     unsafe { new_master.recurrenceRules() }.and_then(|rules| {
                                         rules.to_vec().into_iter().next().and_then(|r| {
-                                            ek_rule_to_rrule_string(&r, actual_all_day, display_tz)
+                                            ek_rule_to_rrule_string(&r, actual_all_day)
                                         })
                                     });
                                 if expected_str.is_some() && actual_str != expected_str {
@@ -2231,8 +2225,6 @@ mod tests {
     #[test]
     fn ek_rule_to_rrule_string_preserves_full_rrule_components() {
         autoreleasepool(|_| {
-            let rome = TimeZone::get("Europe/Rome").unwrap();
-
             // Monthly on the first Monday: BYDAY=1MO
             let first_mon =
                 unsafe { EKRecurrenceDayOfWeek::dayOfWeek_weekNumber(EKWeekday::Monday, 1) };
@@ -2252,7 +2244,7 @@ mod tests {
                 )
             };
             assert_eq!(
-                ek_rule_to_rrule_string(&rule_1mo, false, &rome).as_deref(),
+                ek_rule_to_rrule_string(&rule_1mo, false).as_deref(),
                 Some("FREQ=MONTHLY;BYDAY=1MO")
             );
 
@@ -2276,7 +2268,7 @@ mod tests {
                 )
             };
             assert_eq!(
-                ek_rule_to_rrule_string(&rule_thanksgiving, false, &rome).as_deref(),
+                ek_rule_to_rrule_string(&rule_thanksgiving, false).as_deref(),
                 Some("FREQ=YEARLY;BYDAY=3TH;BYMONTH=11")
             );
 
@@ -2304,7 +2296,7 @@ mod tests {
                 )
             };
             assert_eq!(
-                ek_rule_to_rrule_string(&rule_setpos, false, &rome).as_deref(),
+                ek_rule_to_rrule_string(&rule_setpos, false).as_deref(),
                 Some("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1")
             );
 
@@ -2328,7 +2320,7 @@ mod tests {
                 )
             };
             assert_eq!(
-                ek_rule_to_rrule_string(&rule_weekno, false, &rome).as_deref(),
+                ek_rule_to_rrule_string(&rule_weekno, false).as_deref(),
                 Some("FREQ=YEARLY;BYWEEKNO=1,-1")
             );
 
@@ -2351,7 +2343,7 @@ mod tests {
                 )
             };
             assert_eq!(
-                ek_rule_to_rrule_string(&rule_yearday, false, &rome).as_deref(),
+                ek_rule_to_rrule_string(&rule_yearday, false).as_deref(),
                 Some("FREQ=YEARLY;BYYEARDAY=1,-1")
             );
         });
@@ -2464,7 +2456,7 @@ mod tests {
             .expect("v1 COUNT split should succeed")
             .expect("COUNT adjustment must return a replacement rule");
             assert_eq!(
-                ek_rule_to_rrule_string(&tail, false, &rome).as_deref(),
+                ek_rule_to_rrule_string(&tail, false).as_deref(),
                 Some("FREQ=WEEKLY;BYDAY=MO;COUNT=8")
             );
 
@@ -2499,7 +2491,7 @@ mod tests {
             .expect("weekday shift on plain BYDAY with BYMONTH should succeed")
             .expect("weekday shift must return updated rule");
             assert_eq!(
-                ek_rule_to_rrule_string(&shifted, false, &rome).as_deref(),
+                ek_rule_to_rrule_string(&shifted, false).as_deref(),
                 Some("FREQ=YEARLY;BYDAY=TU;BYMONTH=6")
             );
         });
@@ -2574,7 +2566,7 @@ mod tests {
             .expect("rule update expected")
             .expect("replacement rule expected");
             assert_eq!(
-                ek_rule_to_rrule_string(&updated, false, &rome).as_deref(),
+                ek_rule_to_rrule_string(&updated, false).as_deref(),
                 Some("FREQ=YEARLY;BYDAY=TU;BYMONTH=6")
             );
 
@@ -2608,7 +2600,7 @@ mod tests {
             .expect("update expected")
             .expect("replacement rule expected");
             assert_eq!(
-                ek_rule_to_rrule_string(&replaced, false, &rome).as_deref(),
+                ek_rule_to_rrule_string(&replaced, false).as_deref(),
                 Some("FREQ=DAILY")
             );
         });
