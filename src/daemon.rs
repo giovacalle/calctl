@@ -170,6 +170,15 @@ impl Drop for ActiveGuard {
 }
 
 fn bind_socket(path: &Path) -> Result<UnixListener, ErrorBody> {
+    // A socket that still accepts connections belongs to a live daemon: removing it
+    // would leave that daemon running but unreachable.
+    if UnixStream::connect(path).is_ok() {
+        return Err(ErrorBody::new(
+            "daemon_unavailable",
+            format!("a daemon is already serving on {}", path.display()),
+        ));
+    }
+
     if let Err(e) = fs::remove_file(path)
         && e.kind() != ErrorKind::NotFound
     {
