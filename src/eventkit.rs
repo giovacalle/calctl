@@ -532,6 +532,8 @@ fn clone_ek_rule_with(
 ///
 /// `planned` is the rule the update already plans to set, or `None` when it keeps the
 /// series' rule (`orig_rules`) as is. Returns the rule to set, or `None` to keep it.
+/// A rule with a non-default `WKST` is left alone: EventKit cannot rebuild it, and
+/// refusing would block a switch that otherwise succeeds.
 fn refit_rule_end_for_all_day_switch(
     planned: Option<Retained<EKRecurrenceRule>>,
     orig_rules: Option<&NSArray<EKRecurrenceRule>>,
@@ -549,6 +551,9 @@ fn refit_rule_end_for_all_day_switch(
             _ => return Ok(planned),
         },
     };
+    if has_non_default_wkst(&base) {
+        return Ok(planned);
+    }
     let Some(end) = (unsafe { base.recurrenceEnd() }) else {
         return Ok(planned);
     };
