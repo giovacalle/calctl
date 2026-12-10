@@ -2017,4 +2017,133 @@ mod tests {
         assert_eq!(err.code, "permission_denied");
         assert_eq!(exit_code(&err.code), 11);
     }
+
+    #[test]
+    fn ek_rule_to_rrule_string_preserves_full_rrule_components() {
+        autoreleasepool(|_| {
+            let rome = TimeZone::get("Europe/Rome").unwrap();
+
+            // Monthly on the first Monday: BYDAY=1MO
+            let first_mon =
+                unsafe { EKRecurrenceDayOfWeek::dayOfWeek_weekNumber(EKWeekday::Monday, 1) };
+            let days = NSArray::from_retained_slice(&[first_mon]);
+            let rule_1mo = unsafe {
+                EKRecurrenceRule::initRecurrenceWithFrequency_interval_daysOfTheWeek_daysOfTheMonth_monthsOfTheYear_weeksOfTheYear_daysOfTheYear_setPositions_end(
+                    EKRecurrenceRule::alloc(),
+                    EKRecurrenceFrequency::Monthly,
+                    1,
+                    Some(&days),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            assert_eq!(
+                ek_rule_to_rrule_string(&rule_1mo, false, &rome).as_deref(),
+                Some("FREQ=MONTHLY;BYDAY=1MO")
+            );
+
+            // Yearly on 3rd Thursday of November: BYDAY=3TH;BYMONTH=11
+            let third_thu =
+                unsafe { EKRecurrenceDayOfWeek::dayOfWeek_weekNumber(EKWeekday::Thursday, 3) };
+            let days_thu = NSArray::from_retained_slice(&[third_thu]);
+            let nov = NSArray::from_retained_slice(&[NSNumber::numberWithInteger(11)]);
+            let rule_thanksgiving = unsafe {
+                EKRecurrenceRule::initRecurrenceWithFrequency_interval_daysOfTheWeek_daysOfTheMonth_monthsOfTheYear_weeksOfTheYear_daysOfTheYear_setPositions_end(
+                    EKRecurrenceRule::alloc(),
+                    EKRecurrenceFrequency::Yearly,
+                    1,
+                    Some(&days_thu),
+                    None,
+                    Some(&nov),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            assert_eq!(
+                ek_rule_to_rrule_string(&rule_thanksgiving, false, &rome).as_deref(),
+                Some("FREQ=YEARLY;BYDAY=3TH;BYMONTH=11")
+            );
+
+            // Monthly on last weekday using BYSETPOS=-1
+            let weekdays = NSArray::from_retained_slice(&[
+                unsafe { EKRecurrenceDayOfWeek::dayOfWeek(EKWeekday::Monday) },
+                unsafe { EKRecurrenceDayOfWeek::dayOfWeek(EKWeekday::Tuesday) },
+                unsafe { EKRecurrenceDayOfWeek::dayOfWeek(EKWeekday::Wednesday) },
+                unsafe { EKRecurrenceDayOfWeek::dayOfWeek(EKWeekday::Thursday) },
+                unsafe { EKRecurrenceDayOfWeek::dayOfWeek(EKWeekday::Friday) },
+            ]);
+            let last_pos = NSArray::from_retained_slice(&[NSNumber::numberWithInteger(-1)]);
+            let rule_setpos = unsafe {
+                EKRecurrenceRule::initRecurrenceWithFrequency_interval_daysOfTheWeek_daysOfTheMonth_monthsOfTheYear_weeksOfTheYear_daysOfTheYear_setPositions_end(
+                    EKRecurrenceRule::alloc(),
+                    EKRecurrenceFrequency::Monthly,
+                    1,
+                    Some(&weekdays),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&last_pos),
+                    None,
+                )
+            };
+            assert_eq!(
+                ek_rule_to_rrule_string(&rule_setpos, false, &rome).as_deref(),
+                Some("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1")
+            );
+
+            // Yearly with BYWEEKNO and BYYEARDAY
+            let weeks = NSArray::from_retained_slice(&[
+                NSNumber::numberWithInteger(1),
+                NSNumber::numberWithInteger(-1),
+            ]);
+            let rule_weekno = unsafe {
+                EKRecurrenceRule::initRecurrenceWithFrequency_interval_daysOfTheWeek_daysOfTheMonth_monthsOfTheYear_weeksOfTheYear_daysOfTheYear_setPositions_end(
+                    EKRecurrenceRule::alloc(),
+                    EKRecurrenceFrequency::Yearly,
+                    1,
+                    None,
+                    None,
+                    None,
+                    Some(&weeks),
+                    None,
+                    None,
+                    None,
+                )
+            };
+            assert_eq!(
+                ek_rule_to_rrule_string(&rule_weekno, false, &rome).as_deref(),
+                Some("FREQ=YEARLY;BYWEEKNO=1,-1")
+            );
+
+            let ydays = NSArray::from_retained_slice(&[
+                NSNumber::numberWithInteger(1),
+                NSNumber::numberWithInteger(-1),
+            ]);
+            let rule_yearday = unsafe {
+                EKRecurrenceRule::initRecurrenceWithFrequency_interval_daysOfTheWeek_daysOfTheMonth_monthsOfTheYear_weeksOfTheYear_daysOfTheYear_setPositions_end(
+                    EKRecurrenceRule::alloc(),
+                    EKRecurrenceFrequency::Yearly,
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&ydays),
+                    None,
+                    None,
+                )
+            };
+            assert_eq!(
+                ek_rule_to_rrule_string(&rule_yearday, false, &rome).as_deref(),
+                Some("FREQ=YEARLY;BYYEARDAY=1,-1")
+            );
+        });
+    }
 }
