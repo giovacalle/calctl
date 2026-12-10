@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use block2::RcBlock;
-use jiff::civil::{Time, Weekday};
+use jiff::civil::{Date, Time, Weekday};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Span, Timestamp};
 use objc2::AnyThread;
@@ -632,6 +632,482 @@ fn find_first_remaining_ek_occurrence(
     Ok(None)
 }
 
+enum EkSchedule {
+    Timed {
+        start: Timestamp,
+        duration: SignedDuration,
+        tz: TimeZone,
+        has_explicit_tz: bool,
+    },
+    AllDay {
+        start_date: Date,
+        day_count: i64,
+    },
+}
+
+impl EkSchedule {
+    fn start_timestamp(&self, display_tz: &TimeZone) -> Result<Timestamp, StoreError> {
+        match self {
+            EkSchedule::Timed { start, .. } => Ok(*start),
+            EkSchedule::AllDay { start_date, .. } => {
+                date_midnight_in_tz(*start_date, display_tz).map_err(StoreError::InvalidInput)
+            }
+        }
+    }
+
+    fn weekday(&self, display_tz: &TimeZone) -> Weekday {
+        match self {
+            EkSchedule::Timed { start, tz, .. } => tz.to_datetime(*start).weekday(),
+            EkSchedule::AllDay { start_date, .. } => {
+                let _ = display_tz;
+                start_date.weekday()
+            }
+        }
+    }
+}
+
+fn read_ek_schedule(ev: &EKEvent, display_tz: &TimeZone) -> Result<EkSchedule, StoreError> {
+    let all_day = unsafe { ev.isAllDay() };
+    let raw_start = nsdate_to_timestamp(&unsafe { ev.startDate() })?;
+    let raw_end = nsdate_to_timestamp(&unsafe { ev.endDate() })?;
+    if all_day {
+        let (norm_start, norm_end) = normalize_all_day_bounds(raw_start, raw_end, display_tz)?;
+        let start_date = display_tz.to_datetime(norm_start).date();
+        let end_date_excl = display_tz.to_datetime(norm_end).date();
+        let span = start_date
+            .until(end_date_excl)
+            .map_err(|e| StoreError::Calendar(format!("invalid all-day span: {e}")))?;
+        let day_count = i64::from(span.get_days()).max(1);
+        Ok(EkSchedule::AllDay {
+            start_date,
+            day_count,
+        })
+    } else {
+        let duration = raw_end.duration_since(raw_start);
+        let (tz, has_explicit_tz) = match unsafe { ev.timeZone() } {
+            Some(ns_tz) => (
+                TimeZone::get(&ns_tz.name().to_string()).unwrap_or_else(|_| display_tz.clone()),
+                true,
+            ),
+            None => (display_tz.clone(), false),
+        };
+        Ok(EkSchedule::Timed {
+            start: raw_start,
+            duration,
+            tz,
+            has_explicit_tz,
+        })
+    }
+}
+
+fn apply_ek_schedule_changes(
+    current: &EkSchedule,
+    changes: &EventChanges,
+    display_tz: &TimeZone,
+) -> Result<EkSchedule, StoreError> {
+    let want_all_day = changes
+        .all_day
+        .unwrap_or(matches!(current, EkSchedule::AllDay { .. }));
+
+    if want_all_day {
+        if changes.duration.is_some() {
+            return Err(StoreError::InvalidInput(
+                "`--duration` cannot be used with all-day events".to_string(),
+            ));
+        }
+        let (cur_start_date, cur_day_count) = match current {
+            EkSchedule::AllDay {
+                start_date,
+                day_count,
+            } => (*start_date, *day_count),
+            EkSchedule::Timed { start, tz, .. } => (tz.to_datetime(*start).date(), 1),
+        };
+        let start_date = changes
+            .start_date
+            .or_else(|| changes.start.map(|ts| display_tz.to_datetime(ts).date()))
+            .unwrap_or(cur_start_date);
+        let day_count = if let Some(end_date) = changes.end_date {
+            if end_date < start_date {
+                return Err(StoreError::InvalidInput(
+                    "`end` date must be on or after `start` date".to_string(),
+                ));
+            }
+            let span = start_date
+                .until(end_date)
+                .map_err(|e| StoreError::InvalidInput(format!("invalid date span: {e}")))?;
+            i64::from(span.get_days()) + 1
+        } else if let Some(end_ts) = changes.end {
+            let end_date = display_tz.to_datetime(end_ts).date();
+            if end_date < start_date {
+                return Err(StoreError::InvalidInput(
+                    "`end` date must be on or after `start` date".to_string(),
+                ));
+            }
+            let span = start_date
+                .until(end_date)
+                .map_err(|e| StoreError::InvalidInput(format!("invalid date span: {e}")))?;
+            i64::from(span.get_days()) + 1
+        } else {
+            cur_day_count
+        };
+
+        Ok(EkSchedule::AllDay {
+            start_date,
+            day_count,
+        })
+    } else {
+        let (cur_start, cur_duration, cur_tz, has_explicit_tz) = match current {
+            EkSchedule::Timed {
+                start,
+                duration,
+                tz,
+                has_explicit_tz,
+            } => (*start, *duration, tz.clone(), *has_explicit_tz),
+            EkSchedule::AllDay { start_date, .. } => {
+                let start = date_midnight_in_tz(*start_date, display_tz)
+                    .map_err(StoreError::InvalidInput)?;
+                (
+                    start,
+                    SignedDuration::from_hours(1),
+                    display_tz.clone(),
+                    true,
+                )
+            }
+        };
+
+        let new_start = changes.start.unwrap_or(cur_start);
+        let new_duration = if let Some(dur) = changes.duration {
+            if dur <= SignedDuration::ZERO {
+                return Err(StoreError::InvalidInput(
+                    "duration must be positive".to_string(),
+                ));
+            }
+            dur
+        } else if let Some(end_ts) = changes.end {
+            let dur = end_ts.duration_since(new_start);
+            if dur <= SignedDuration::ZERO {
+                return Err(StoreError::InvalidInput(
+                    "event end must be after start".to_string(),
+                ));
+            }
+            dur
+        } else {
+            cur_duration
+        };
+
+        Ok(EkSchedule::Timed {
+            start: new_start,
+            duration: new_duration,
+            tz: cur_tz,
+            has_explicit_tz,
+        })
+    }
+}
+
+fn apply_ek_master_schedule_delta(
+    master: &EkSchedule,
+    ref_start: Timestamp,
+    changes: &EventChanges,
+    display_tz: &TimeZone,
+) -> Result<(EkSchedule, Option<(Weekday, Weekday)>), StoreError> {
+    let want_all_day = changes
+        .all_day
+        .unwrap_or(matches!(master, EkSchedule::AllDay { .. }));
+
+    if want_all_day != matches!(master, EkSchedule::AllDay { .. }) {
+        let shifted = apply_ek_schedule_changes(master, changes, display_tz)?;
+        return Ok((shifted, None));
+    }
+
+    match master {
+        EkSchedule::Timed {
+            start,
+            duration,
+            tz,
+            has_explicit_tz,
+        } => {
+            let ref_dt = tz.to_datetime(ref_start);
+            let master_dt = tz.to_datetime(*start);
+            let old_wd = ref_dt.weekday();
+
+            let (new_start, new_wd) = if let Some(new_ref_start) = changes.start {
+                let new_ref_dt = tz.to_datetime(new_ref_start);
+                let delta = ref_dt
+                    .until(new_ref_dt)
+                    .map_err(|e| StoreError::InvalidInput(format!("invalid time shift: {e}")))?;
+                let shifted_dt = master_dt.checked_add(delta).map_err(|e| {
+                    StoreError::InvalidInput(format!("shifted start out of range: {e}"))
+                })?;
+                let shifted_ts = tz.to_timestamp(shifted_dt).map_err(|e| {
+                    StoreError::InvalidInput(format!("cannot resolve shifted start: {e}"))
+                })?;
+                (shifted_ts, new_ref_dt.weekday())
+            } else {
+                (*start, old_wd)
+            };
+
+            let new_duration = if let Some(dur) = changes.duration {
+                if dur <= SignedDuration::ZERO {
+                    return Err(StoreError::InvalidInput(
+                        "duration must be positive".to_string(),
+                    ));
+                }
+                dur
+            } else if let Some(new_ref_end) = changes.end {
+                let eff_ref_start = changes.start.unwrap_or(ref_start);
+                let dur = new_ref_end.duration_since(eff_ref_start);
+                if dur <= SignedDuration::ZERO {
+                    return Err(StoreError::InvalidInput(
+                        "event end must be after start".to_string(),
+                    ));
+                }
+                dur
+            } else {
+                *duration
+            };
+
+            let wd_shift = (new_wd != old_wd).then_some((old_wd, new_wd));
+            Ok((
+                EkSchedule::Timed {
+                    start: new_start,
+                    duration: new_duration,
+                    tz: tz.clone(),
+                    has_explicit_tz: *has_explicit_tz,
+                },
+                wd_shift,
+            ))
+        }
+        EkSchedule::AllDay {
+            start_date,
+            day_count,
+        } => {
+            if changes.duration.is_some() {
+                return Err(StoreError::InvalidInput(
+                    "`--duration` cannot be used with all-day events".to_string(),
+                ));
+            }
+            let ref_date = display_tz.to_datetime(ref_start).date();
+            let old_wd = ref_date.weekday();
+            let new_ref_date = changes
+                .start_date
+                .or_else(|| changes.start.map(|ts| display_tz.to_datetime(ts).date()));
+
+            let (new_start_date, new_wd) = if let Some(target_date) = new_ref_date {
+                let delta = ref_date
+                    .until(target_date)
+                    .map_err(|e| StoreError::InvalidInput(format!("invalid date shift: {e}")))?;
+                let shifted = start_date.checked_add(delta).map_err(|e| {
+                    StoreError::InvalidInput(format!("shifted date out of range: {e}"))
+                })?;
+                (shifted, target_date.weekday())
+            } else {
+                (*start_date, old_wd)
+            };
+
+            let eff_ref_date = new_ref_date.unwrap_or(ref_date);
+            let new_day_count = if let Some(end_date) = changes
+                .end_date
+                .or_else(|| changes.end.map(|ts| display_tz.to_datetime(ts).date()))
+            {
+                if end_date < eff_ref_date {
+                    return Err(StoreError::InvalidInput(
+                        "`end` date must be on or after `start` date".to_string(),
+                    ));
+                }
+                let span = eff_ref_date
+                    .until(end_date)
+                    .map_err(|e| StoreError::InvalidInput(format!("invalid date span: {e}")))?;
+                i64::from(span.get_days()) + 1
+            } else {
+                *day_count
+            };
+
+            let wd_shift = (new_wd != old_wd).then_some((old_wd, new_wd));
+            Ok((
+                EkSchedule::AllDay {
+                    start_date: new_start_date,
+                    day_count: new_day_count,
+                },
+                wd_shift,
+            ))
+        }
+    }
+}
+
+fn write_ek_schedule(
+    ev: &EKEvent,
+    sched: &EkSchedule,
+    display_tz: &TimeZone,
+) -> Result<(), StoreError> {
+    match sched {
+        EkSchedule::Timed {
+            start,
+            duration,
+            tz,
+            has_explicit_tz,
+        } => {
+            if *duration <= SignedDuration::ZERO {
+                return Err(StoreError::InvalidInput(
+                    "event end must be after start".to_string(),
+                ));
+            }
+            let end = start
+                .checked_add(*duration)
+                .map_err(|e| StoreError::InvalidInput(format!("event end overflow: {e}")))?;
+            unsafe {
+                ev.setAllDay(false);
+                if *has_explicit_tz {
+                    let ns_tz = tz
+                        .iana_name()
+                        .and_then(|name| NSTimeZone::timeZoneWithName(&NSString::from_str(name)))
+                        .unwrap_or_else(NSTimeZone::localTimeZone);
+                    ev.setTimeZone(Some(&ns_tz));
+                }
+                ev.setStartDate(Some(&timestamp_to_nsdate(*start)));
+                ev.setEndDate(Some(&timestamp_to_nsdate(end)));
+            }
+            Ok(())
+        }
+        EkSchedule::AllDay {
+            start_date,
+            day_count,
+        } => {
+            if *day_count < 1 {
+                return Err(StoreError::InvalidInput(
+                    "all-day event must span at least one day".to_string(),
+                ));
+            }
+            let start_ts =
+                date_midnight_in_tz(*start_date, display_tz).map_err(StoreError::InvalidInput)?;
+            let last_date = start_date
+                .checked_add(Span::new().days(*day_count - 1))
+                .map_err(|e| StoreError::InvalidInput(format!("invalid date span: {e}")))?;
+            let end_ts = display_tz
+                .to_timestamp(last_date.at(23, 59, 59, 0))
+                .map_err(|e| {
+                    StoreError::InvalidInput(format!("cannot resolve end date {last_date}: {e}"))
+                })?;
+            unsafe {
+                ev.setAllDay(true);
+                ev.setTimeZone(None);
+                ev.setStartDate(Some(&timestamp_to_nsdate(start_ts)));
+                ev.setEndDate(Some(&timestamp_to_nsdate(end_ts)));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn apply_ek_field_changes(
+    ev: &EKEvent,
+    target_cal: Option<&EKCalendar>,
+    changes: &EventChanges,
+) -> Result<(), StoreError> {
+    if let Some(cal) = target_cal {
+        unsafe { ev.setCalendar(Some(cal)) };
+    }
+    if let Some(title) = &changes.title {
+        unsafe { ev.setTitle(Some(&NSString::from_str(title))) };
+    }
+    if let Some(loc_opt) = &changes.location {
+        match loc_opt {
+            Some(s) if !s.is_empty() => unsafe { ev.setLocation(Some(&NSString::from_str(s))) },
+            _ => unsafe { ev.setLocation(None) },
+        }
+    }
+    if let Some(notes_opt) = &changes.notes {
+        match notes_opt {
+            Some(s) if !s.is_empty() => unsafe { ev.setNotes(Some(&NSString::from_str(s))) },
+            _ => unsafe { ev.setNotes(None) },
+        }
+    }
+    if let Some(url_opt) = &changes.url {
+        match url_opt {
+            Some(s) if !s.is_empty() => {
+                let ns_url = NSURL::URLWithString(&NSString::from_str(s))
+                    .ok_or_else(|| StoreError::InvalidInput(format!("invalid URL `{s}`")))?;
+                unsafe { ev.setURL(Some(&ns_url)) };
+            }
+            _ => unsafe { ev.setURL(None) },
+        }
+    }
+    if let Some(mins_list) = &changes.alarms {
+        if mins_list.is_empty() {
+            unsafe { ev.setAlarms(None) };
+        } else {
+            let ek_alarms: Vec<Retained<EKAlarm>> = mins_list
+                .iter()
+                .map(|&m| unsafe { EKAlarm::alarmWithRelativeOffset(-(m as f64) * 60.0) })
+                .collect();
+            let arr = NSArray::from_retained_slice(&ek_alarms);
+            unsafe { ev.setAlarms(Some(&arr)) };
+        }
+    }
+    Ok(())
+}
+
+fn set_ek_recurrence(
+    ev: &EKEvent,
+    rule: Option<&RRule>,
+    display_tz: &TimeZone,
+) -> Result<(), StoreError> {
+    unsafe { ev.setRecurrenceRules(None) };
+    if let Some(r) = rule {
+        let ek_rule = rrule_to_ek_rule(r, display_tz)?;
+        unsafe { ev.addRecurrenceRule(&ek_rule) };
+    }
+    Ok(())
+}
+
+fn read_ek_rrule(ev: &EKEvent, display_tz: &TimeZone) -> Option<RRule> {
+    let all_day = unsafe { ev.isAllDay() };
+    let rules = unsafe { ev.recurrenceRules() }?;
+    let first = rules.to_vec().into_iter().next()?;
+    let raw = ek_rule_to_rrule_string(&first, all_day, display_tz)?;
+    RRule::parse(&raw).ok()
+}
+
+fn shift_single_byday(rule: &mut RRule, shift: Option<(Weekday, Weekday)>) {
+    if let Some((old_wd, new_wd)) = shift
+        && rule.by_day.as_deref() == Some(&[old_wd])
+    {
+        rule.by_day = Some(vec![new_wd]);
+    }
+}
+
+fn count_rule_occurrences_before(
+    rule: &RRule,
+    master_sched: &EkSchedule,
+    target_ts: Timestamp,
+    display_tz: &TimeZone,
+) -> usize {
+    match master_sched {
+        EkSchedule::Timed { start, tz, .. } => {
+            let dtstart = tz.to_datetime(*start);
+            rule.count_timed_before(dtstart, tz, target_ts)
+        }
+        EkSchedule::AllDay { start_date, .. } => {
+            rule.count_all_day_before(*start_date, display_tz, target_ts)
+        }
+    }
+}
+
+fn resolve_writable_calendar(
+    store: &EKEventStore,
+    cal_id: &str,
+) -> Result<Retained<EKCalendar>, StoreError> {
+    let ns_cal_id = NSString::from_str(cal_id);
+    let cal = unsafe { store.calendarWithIdentifier(&ns_cal_id) }
+        .ok_or_else(|| StoreError::NotFound(format!("calendar not found: {cal_id}")))?;
+    if !unsafe { cal.allowsContentModifications() } {
+        let cal_title = unsafe { cal.title() }.to_string();
+        return Err(StoreError::InvalidInput(format!(
+            "calendar `{cal_title}` is read-only"
+        )));
+    }
+    Ok(cal)
+}
+
 fn ensure_event_calendar_writable(ev: &EKEvent) -> Result<(), StoreError> {
     if let Some(cal) = unsafe { ev.calendar() }
         && !unsafe { cal.allowsContentModifications() }
@@ -918,16 +1394,306 @@ impl CalendarStore for EventKitStore {
 
     fn update_event(
         &self,
-        _series_id: &str,
-        _occurrence_start: Option<Timestamp>,
-        _changes: EventChanges,
-        _span: WriteSpan,
-        _display_tz: &TimeZone,
+        series_id: &str,
+        occurrence_start: Option<Timestamp>,
+        changes: EventChanges,
+        span: WriteSpan,
+        display_tz: &TimeZone,
     ) -> Result<EventOccurrence, StoreError> {
         Self::check_permission()?;
-        Err(StoreError::Calendar(
-            "update is not implemented on EventKit yet".into(),
-        ))
+
+        // Returns `(series_id_to_read, preferred_occ_start, fallback_to_first)`.
+        let (read_series_id, read_occ_start, allow_fallback): (String, Option<Timestamp>, bool) =
+            autoreleasepool(|_| {
+                let store = unsafe { EKEventStore::new() };
+                let target_cal = match &changes.calendar_id {
+                    Some(cal_id) => Some(resolve_writable_calendar(&store, cal_id)?),
+                    None => None,
+                };
+
+                let ns_id = NSString::from_str(series_id);
+                let Some(master) = (unsafe { store.eventWithIdentifier(&ns_id) }) else {
+                    return Err(StoreError::NotFound(format!(
+                        "event not found: {series_id}"
+                    )));
+                };
+                ensure_event_calendar_writable(&master)?;
+
+                let is_recurring =
+                    unsafe { master.hasRecurrenceRules() } || unsafe { master.isDetached() };
+
+                if !is_recurring {
+                    if let Some(ts) = occurrence_start {
+                        return Err(StoreError::NotFound(format!(
+                            "event not found: {series_id}@{ts}"
+                        )));
+                    }
+                    let cur_sched = read_ek_schedule(&master, display_tz)?;
+                    let new_sched = apply_ek_schedule_changes(&cur_sched, &changes, display_tz)?;
+                    let new_rule = match &changes.recurrence {
+                        Some(Some(raw)) => {
+                            Some(Some(RRule::parse(raw).map_err(StoreError::InvalidInput)?))
+                        }
+                        Some(None) => Some(None),
+                        None => None,
+                    };
+
+                    write_ek_schedule(&master, &new_sched, display_tz)?;
+                    apply_ek_field_changes(&master, target_cal.as_deref(), &changes)?;
+                    if let Some(rule_opt) = new_rule {
+                        set_ek_recurrence(&master, rule_opt.as_ref(), display_tz)?;
+                    }
+
+                    unsafe { store.saveEvent_span_commit_error(&master, EKSpan::ThisEvent, true) }
+                        .map_err(|e| ns_error_to_store_error("failed to update event", &e))?;
+
+                    let saved_id = unsafe { master.eventIdentifier() }
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| series_id.to_string());
+                    return Ok((saved_id, None, true));
+                }
+
+                match span {
+                    WriteSpan::This => {
+                        if changes.recurrence.is_some() {
+                            return Err(StoreError::InvalidInput(
+                                "cannot change recurrence rule with `--span this`".to_string(),
+                            ));
+                        }
+                        let target = resolve_target_ek_occurrence(
+                            &store,
+                            series_id,
+                            &master,
+                            occurrence_start,
+                            display_tz,
+                        )?;
+                        ensure_event_calendar_writable(&target)?;
+
+                        let target_all_day = unsafe { target.isAllDay() };
+                        let orig_occ_start =
+                            ek_event_occurrence_start(&target, target_all_day, display_tz)?;
+                        let cur_sched = read_ek_schedule(&target, display_tz)?;
+                        let new_sched =
+                            apply_ek_schedule_changes(&cur_sched, &changes, display_tz)?;
+
+                        write_ek_schedule(&target, &new_sched, display_tz)?;
+                        apply_ek_field_changes(&target, target_cal.as_deref(), &changes)?;
+
+                        unsafe {
+                            store.saveEvent_span_commit_error(&target, EKSpan::ThisEvent, true)
+                        }
+                        .map_err(|e| ns_error_to_store_error("failed to update occurrence", &e))?;
+
+                        Ok((series_id.to_string(), orig_occ_start, false))
+                    }
+                    WriteSpan::Future => {
+                        if matches!(changes.recurrence, Some(None)) {
+                            return Err(StoreError::InvalidInput(
+                                "`--no-repeat` requires `--span all`".to_string(),
+                            ));
+                        }
+                        let target = resolve_target_ek_occurrence(
+                            &store,
+                            series_id,
+                            &master,
+                            occurrence_start,
+                            display_tz,
+                        )?;
+                        ensure_event_calendar_writable(&target)?;
+
+                        let target_all_day = unsafe { target.isAllDay() };
+                        let target_occ_start =
+                            ek_event_occurrence_start(&target, target_all_day, display_tz)?
+                                .ok_or_else(|| {
+                                    StoreError::Calendar(
+                                        "recurring occurrence missing occurrenceDate".to_string(),
+                                    )
+                                })?;
+
+                        let master_sched = read_ek_schedule(&master, display_tz)?;
+                        let target_sched = read_ek_schedule(&target, display_tz)?;
+                        let old_wd = target_sched.weekday(display_tz);
+                        let new_sched =
+                            apply_ek_schedule_changes(&target_sched, &changes, display_tz)?;
+                        let new_wd = new_sched.weekday(display_tz);
+                        let wd_shift = (new_wd != old_wd).then_some((old_wd, new_wd));
+
+                        let orig_rule = read_ek_rrule(&master, display_tz);
+                        let tail_rule = match &changes.recurrence {
+                            Some(Some(raw)) => {
+                                Some(RRule::parse(raw).map_err(StoreError::InvalidInput)?)
+                            }
+                            None => match &orig_rule {
+                                Some(rule) => {
+                                    let mut r = if let Some(total) = rule.count {
+                                        let before_count = count_rule_occurrences_before(
+                                            rule,
+                                            &master_sched,
+                                            target_occ_start,
+                                            display_tz,
+                                        );
+                                        let rem = total.saturating_sub(before_count);
+                                        if rem == 0 {
+                                            return Err(StoreError::InvalidInput(
+                                                "no remaining occurrences for future span"
+                                                    .to_string(),
+                                            ));
+                                        }
+                                        rule.with_count(rem)
+                                    } else {
+                                        rule.clone()
+                                    };
+                                    shift_single_byday(&mut r, wd_shift);
+                                    Some(r)
+                                }
+                                None => None,
+                            },
+                            Some(None) => unreachable!("handled above"),
+                        };
+
+                        write_ek_schedule(&target, &new_sched, display_tz)?;
+                        apply_ek_field_changes(&target, target_cal.as_deref(), &changes)?;
+                        if let Some(ref rule) = tail_rule {
+                            set_ek_recurrence(&target, Some(rule), display_tz)?;
+                        }
+
+                        unsafe {
+                            store.saveEvent_span_commit_error(&target, EKSpan::FutureEvents, true)
+                        }
+                        .map_err(|e| {
+                            ns_error_to_store_error("failed to update future occurrences", &e)
+                        })?;
+
+                        let new_series_id = unsafe { target.eventIdentifier() }
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| series_id.to_string());
+
+                        // Verify the split tail carries the expected recurrence rule (e.g.
+                        // remaining COUNT); if EventKit rewrote it during the split, fix it up.
+                        if let Some(ref expected_rule) = tail_rule {
+                            let expected_str = expected_rule.to_rrule_string();
+                            let fresh = unsafe { EKEventStore::new() };
+                            let ns_new_id = NSString::from_str(&new_series_id);
+                            if let Some(new_master) =
+                                (unsafe { fresh.eventWithIdentifier(&ns_new_id) })
+                            {
+                                let actual_str = read_ek_rrule(&new_master, display_tz)
+                                    .map(|r| r.to_rrule_string());
+                                if actual_str.as_deref() != Some(expected_str.as_str()) {
+                                    set_ek_recurrence(
+                                        &new_master,
+                                        Some(expected_rule),
+                                        display_tz,
+                                    )?;
+                                    unsafe {
+                                        fresh.saveEvent_span_commit_error(
+                                            &new_master,
+                                            EKSpan::FutureEvents,
+                                            true,
+                                        )
+                                    }
+                                    .map_err(|e| {
+                                        ns_error_to_store_error(
+                                            "failed to normalize split series recurrence",
+                                            &e,
+                                        )
+                                    })?;
+                                }
+                            }
+                        }
+
+                        let new_first_ts = new_sched.start_timestamp(display_tz)?;
+                        Ok((new_series_id, Some(new_first_ts), true))
+                    }
+                    WriteSpan::All => {
+                        let ref_start = match occurrence_start {
+                            Some(ts) => {
+                                let ref_ev = find_ek_occurrence(&store, series_id, ts, display_tz)?
+                                    .ok_or_else(|| {
+                                        StoreError::NotFound(format!(
+                                            "event not found: {series_id}@{ts}"
+                                        ))
+                                    })?;
+                                read_ek_schedule(&ref_ev, display_tz)?
+                                    .start_timestamp(display_tz)?
+                            }
+                            None => read_ek_schedule(&master, display_tz)?
+                                .start_timestamp(display_tz)?,
+                        };
+
+                        let master_sched = read_ek_schedule(&master, display_tz)?;
+                        let (new_master_sched, wd_shift) = apply_ek_master_schedule_delta(
+                            &master_sched,
+                            ref_start,
+                            &changes,
+                            display_tz,
+                        )?;
+
+                        let new_rule_change: Option<Option<RRule>> = match &changes.recurrence {
+                            Some(None) => Some(None),
+                            Some(Some(raw)) => {
+                                Some(Some(RRule::parse(raw).map_err(StoreError::InvalidInput)?))
+                            }
+                            None => {
+                                if wd_shift.is_some() {
+                                    read_ek_rrule(&master, display_tz).map(|mut r| {
+                                        shift_single_byday(&mut r, wd_shift);
+                                        Some(r)
+                                    })
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+
+                        write_ek_schedule(&master, &new_master_sched, display_tz)?;
+                        apply_ek_field_changes(&master, target_cal.as_deref(), &changes)?;
+                        if let Some(rule_opt) = new_rule_change {
+                            set_ek_recurrence(&master, rule_opt.as_ref(), display_tz)?;
+                        }
+
+                        unsafe {
+                            store.saveEvent_span_commit_error(&master, EKSpan::FutureEvents, true)
+                        }
+                        .map_err(|e| {
+                            ns_error_to_store_error("failed to update event series", &e)
+                        })?;
+
+                        let saved_id = unsafe { master.eventIdentifier() }
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| series_id.to_string());
+
+                        if matches!(changes.recurrence, Some(None)) {
+                            Ok((saved_id, None, true))
+                        } else if occurrence_start.is_some() {
+                            let target_return = changes
+                                .start
+                                .or_else(|| {
+                                    changes
+                                        .start_date
+                                        .and_then(|d| date_midnight_in_tz(d, display_tz).ok())
+                                })
+                                .or(occurrence_start);
+                            Ok((saved_id, target_return, true))
+                        } else {
+                            Ok((saved_id, None, true))
+                        }
+                    }
+                }
+            })?;
+
+        if let Some(occ) = self.get_event(&read_series_id, read_occ_start, display_tz)? {
+            return Ok(occ);
+        }
+        if allow_fallback
+            && read_occ_start.is_some()
+            && let Some(occ) = self.get_event(&read_series_id, None, display_tz)?
+        {
+            return Ok(occ);
+        }
+        Err(StoreError::Calendar(format!(
+            "updated event `{read_series_id}` could not be read back from EventKit"
+        )))
     }
 
     fn delete_event(
