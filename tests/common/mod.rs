@@ -14,7 +14,7 @@ pub const BIN: &str = env!("CARGO_BIN_EXE_calctl");
 pub const MAX_REQUEST_BYTES: usize = 1_048_576;
 
 pub struct Daemon {
-    child: Child,
+    pub child: Child,
     dir: TempDir,
 }
 
@@ -55,7 +55,7 @@ impl Daemon {
         Self::wait_ready(child, dir)
     }
 
-    fn wait_ready(mut child: Child, dir: TempDir) -> Self {
+    pub fn wait_ready(mut child: Child, dir: TempDir) -> Self {
         let sock_path = dir.path().join("read.sock");
         let deadline = Instant::now() + Duration::from_secs(5);
 

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use jiff::civil::{Date, DateTime, Weekday};
 use jiff::tz::TimeZone;
@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::dates::{date_midnight_in_tz, process_timezone, today_in};
 use crate::rrule::{RRule, Until};
+
+use crate::protocol::ErrorBody;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Calendar {
@@ -83,6 +85,7 @@ pub enum WriteSpan {
 pub enum StoreError {
     NotFound(String),
     InvalidInput(String),
+    Calendar(String),
 }
 
 #[derive(Debug, Clone)]
@@ -121,7 +124,8 @@ pub struct EventChanges {
 }
 
 pub trait CalendarStore: Send + Sync {
-    fn calendars(&self) -> Vec<Calendar>;
+    fn calendars(&self) -> Result<Vec<Calendar>, ErrorBody>;
+    fn calendar_access(&self) -> &'static str;
 
     fn occurrences_in_range(
         &self,
@@ -129,14 +133,14 @@ pub trait CalendarStore: Send + Sync {
         to: Timestamp,
         calendar_ids: Option<&[String]>,
         display_tz: &TimeZone,
-    ) -> Vec<EventOccurrence>;
+    ) -> Result<Vec<EventOccurrence>, StoreError>;
 
     fn get_event(
         &self,
         series_id: &str,
         occurrence_start: Option<Timestamp>,
         display_tz: &TimeZone,
-    ) -> Option<EventOccurrence>;
+    ) -> Result<Option<EventOccurrence>, StoreError>;
 
     fn create_event(
         &self,
@@ -1101,11 +1105,21 @@ impl InMemoryStore {
         }
         Ok(cal)
     }
+
+    fn lock_state(&self) -> Result<MutexGuard<'_, StoreState>, StoreError> {
+        self.state
+            .lock()
+            .map_err(|_| StoreError::Calendar("in-memory store mutex poisoned".to_string()))
+    }
 }
 
 impl CalendarStore for InMemoryStore {
-    fn calendars(&self) -> Vec<Calendar> {
-        self.calendars.clone()
+    fn calendars(&self) -> Result<Vec<Calendar>, ErrorBody> {
+        Ok(self.calendars.clone())
+    }
+
+    fn calendar_access(&self) -> &'static str {
+        "granted"
     }
 
     fn occurrences_in_range(
@@ -1114,8 +1128,8 @@ impl CalendarStore for InMemoryStore {
         to: Timestamp,
         calendar_ids: Option<&[String]>,
         display_tz: &TimeZone,
-    ) -> Vec<EventOccurrence> {
-        let state = self.state.lock().expect("in-memory store mutex poisoned");
+    ) -> Result<Vec<EventOccurrence>, StoreError> {
+        let state = self.lock_state()?;
         let mut out = Vec::new();
 
         let cal_allowed = |cal_id: &str| -> bool {
@@ -1176,7 +1190,7 @@ impl CalendarStore for InMemoryStore {
             }
         }
 
-        out
+        Ok(out)
     }
 
     fn get_event(
@@ -1184,53 +1198,61 @@ impl CalendarStore for InMemoryStore {
         series_id: &str,
         occurrence_start: Option<Timestamp>,
         display_tz: &TimeZone,
-    ) -> Option<EventOccurrence> {
-        let state = self.state.lock().expect("in-memory store mutex poisoned");
-        let ev = state.events.iter().find(|e| e.id == series_id)?;
+    ) -> Result<Option<EventOccurrence>, StoreError> {
+        let state = self.lock_state()?;
+        let Some(ev) = state.events.iter().find(|e| e.id == series_id) else {
+            return Ok(None);
+        };
 
         if ev.rrule.is_some() {
             match occurrence_start {
                 Some(target) => {
                     if ev.deleted_occurrences.contains(&target) {
-                        return None;
+                        return Ok(None);
                     }
                     if let Some(ov) = ev.overrides.get(&target) {
                         let cal_title = self.calendar_title(&ov.calendar_id);
-                        return ov.materialize(
+                        return Ok(ov.materialize(
                             &ev.id,
                             cal_title,
                             ev.recurrence.clone(),
                             target,
                             display_tz,
-                        );
+                        ));
                     }
-                    let (start, end) = ev.rule_find(target, display_tz)?;
+                    let Some((start, end)) = ev.rule_find(target, display_tz) else {
+                        return Ok(None);
+                    };
                     let cal_title = self.calendar_title(&ev.calendar_id);
-                    Some(ev.materialize(cal_title, start, end, Some(start)))
+                    Ok(Some(ev.materialize(cal_title, start, end, Some(start))))
                 }
                 None => {
-                    let (start, end) = ev.rule_first_remaining(display_tz)?;
+                    let Some((start, end)) = ev.rule_first_remaining(display_tz) else {
+                        return Ok(None);
+                    };
                     if let Some(ov) = ev.overrides.get(&start) {
                         let cal_title = self.calendar_title(&ov.calendar_id);
-                        return ov.materialize(
+                        return Ok(ov.materialize(
                             &ev.id,
                             cal_title,
                             ev.recurrence.clone(),
                             start,
                             display_tz,
-                        );
+                        ));
                     }
                     let cal_title = self.calendar_title(&ev.calendar_id);
-                    Some(ev.materialize(cal_title, start, end, Some(start)))
+                    Ok(Some(ev.materialize(cal_title, start, end, Some(start))))
                 }
             }
         } else {
             if occurrence_start.is_some() {
-                return None;
+                return Ok(None);
             }
-            let (start, end) = ev.single_bounds(display_tz)?;
+            let Some((start, end)) = ev.single_bounds(display_tz) else {
+                return Ok(None);
+            };
             let cal_title = self.calendar_title(&ev.calendar_id);
-            Some(ev.materialize(cal_title, start, end, None))
+            Ok(Some(ev.materialize(cal_title, start, end, None)))
         }
     }
 
@@ -1277,7 +1299,7 @@ impl CalendarStore for InMemoryStore {
             }
         };
 
-        let mut state = self.state.lock().expect("in-memory store mutex poisoned");
+        let mut state = self.lock_state()?;
         let id = format!("mem-{}", state.next_id);
 
         let stored = StoredEvent {
@@ -1327,7 +1349,7 @@ impl CalendarStore for InMemoryStore {
             self.ensure_writable_calendar(target_cal_id)?;
         }
 
-        let mut state = self.state.lock().expect("in-memory store mutex poisoned");
+        let mut state = self.lock_state()?;
         let idx = state
             .events
             .iter()
@@ -1728,7 +1750,7 @@ impl CalendarStore for InMemoryStore {
         span: WriteSpan,
         display_tz: &TimeZone,
     ) -> Result<(), StoreError> {
-        let mut state = self.state.lock().expect("in-memory store mutex poisoned");
+        let mut state = self.lock_state()?;
         let idx = state
             .events
             .iter()

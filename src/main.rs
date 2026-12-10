@@ -3,6 +3,12 @@ mod config;
 mod core;
 mod daemon;
 mod dates;
+#[cfg(target_os = "macos")]
+mod eventkit;
+#[cfg(target_os = "macos")]
+mod install;
+#[cfg(target_os = "macos")]
+mod launchd;
 mod protocol;
 mod remote;
 mod rrule;
@@ -13,6 +19,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, error::ErrorKind};
 use serde_json::{Value, json};
@@ -186,7 +193,27 @@ enum DaemonCommand {
         /// Directory where read.sock and write.sock are created
         #[arg(long, env = "CALCTL_SOCKET")]
         socket_dir: PathBuf,
+        /// Exit after this many seconds with no active requests
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        idle_timeout: Option<u64>,
     },
+    /// Build, sign, and register the macOS EventKit LaunchAgent
+    #[cfg(target_os = "macos")]
+    Install {
+        /// Maximum seconds to wait for Calendar access consent
+        #[arg(long, default_value_t = 120)]
+        wait: u64,
+    },
+    /// Report LaunchAgent load state, Calendar access, and daemon version
+    #[cfg(target_os = "macos")]
+    Status,
+    /// Remove the LaunchAgent, app bundle, sockets, signing keychain, and TCC entry
+    #[cfg(target_os = "macos")]
+    Uninstall,
+    /// Run as a launchd socket-activated EventKit daemon (internal)
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    Agent,
 }
 
 fn print_json(value: &Value) {
@@ -577,10 +604,33 @@ fn run(command: Command) -> Result<Option<Value>, ErrorBody> {
             client::send_write("delete", json!({ "id": id, "span": span })).map(Some)
         }
         Command::Daemon {
-            command: DaemonCommand::Serve { socket_dir },
+            command:
+                DaemonCommand::Serve {
+                    socket_dir,
+                    idle_timeout,
+                },
         } => {
             let store = Arc::new(InMemoryStore::seeded());
-            daemon::serve(&socket_dir, store)?;
+            daemon::serve(&socket_dir, store, idle_timeout.map(Duration::from_secs))?;
+            Ok(None)
+        }
+        #[cfg(target_os = "macos")]
+        Command::Daemon {
+            command: DaemonCommand::Install { wait },
+        } => install::install(wait).map(Some),
+        #[cfg(target_os = "macos")]
+        Command::Daemon {
+            command: DaemonCommand::Status,
+        } => install::status().map(Some),
+        #[cfg(target_os = "macos")]
+        Command::Daemon {
+            command: DaemonCommand::Uninstall,
+        } => install::uninstall().map(Some),
+        #[cfg(target_os = "macos")]
+        Command::Daemon {
+            command: DaemonCommand::Agent,
+        } => {
+            launchd::run_agent()?;
             Ok(None)
         }
     }

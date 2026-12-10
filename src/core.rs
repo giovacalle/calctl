@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 
 use crate::config;
 use crate::dates::{format_timestamp_in_tz, parse_iso_date, parse_rfc3339, process_timezone};
-use crate::protocol::{PROTOCOL_VERSION, Response};
+use crate::protocol::{ErrorBody, PROTOCOL_VERSION, Response};
 use crate::rrule::RRule;
 use crate::store::{
     Attendee, Availability, Calendar, CalendarStore, EventChanges, EventOccurrence, NewEvent,
@@ -120,16 +120,16 @@ fn parse_range_params(params: &Map<String, Value>) -> Result<(Timestamp, Timesta
 fn parse_calendar_filter(
     params: &Map<String, Value>,
     store: &dyn CalendarStore,
-) -> Result<Option<Vec<String>>, (&'static str, String)> {
+) -> Result<Option<Vec<String>>, ErrorBody> {
     let requested: Vec<String> = match params.get("calendars") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(arr)) => {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
                 let Some(s) = item.as_str() else {
-                    return Err((
+                    return Err(ErrorBody::new(
                         "invalid_input",
-                        "`calendars` entries must be strings".to_string(),
+                        "`calendars` entries must be strings",
                     ));
                 };
                 out.push(s.to_string());
@@ -137,17 +137,20 @@ fn parse_calendar_filter(
             out
         }
         Some(_) => {
-            return Err(("invalid_input", "`calendars` must be an array".to_string()));
+            return Err(ErrorBody::new(
+                "invalid_input",
+                "`calendars` must be an array",
+            ));
         }
     };
 
     if requested.is_empty() {
         return Ok(None);
     }
-    let all_calendars = store.calendars();
+    let all_calendars = store.calendars()?;
     resolve_calendar_ids(&requested, &all_calendars)
         .map(Some)
-        .map_err(|msg| ("not_found", msg))
+        .map_err(|msg| ErrorBody::new("not_found", msg))
 }
 
 fn compute_free_slots(
@@ -211,7 +214,7 @@ fn handle_events(
 
     let calendar_ids = match parse_calendar_filter(params, store) {
         Ok(ids) => ids,
-        Err((code, msg)) => return Response::err(req_id, code, msg),
+        Err(err) => return Response::err(req_id, err.code, err.message),
     };
 
     let search_lower: Option<String> = match params.get("search") {
@@ -241,7 +244,10 @@ fn handle_events(
     };
 
     let tz = process_timezone();
-    let mut occs = store.occurrences_in_range(from, to, calendar_ids.as_deref(), &tz);
+    let mut occs = match store.occurrences_in_range(from, to, calendar_ids.as_deref(), &tz) {
+        Ok(occs) => occs,
+        Err(err) => return store_error_response(req_id, err),
+    };
 
     if let Some(needle) = &search_lower {
         occs.retain(|occ| {
@@ -320,14 +326,15 @@ fn handle_get(req_id: String, params: &Map<String, Value>, store: &dyn CalendarS
 
     let tz = process_timezone();
     match store.get_event(series_id, occurrence_start, &tz) {
-        Some(occ) => {
+        Ok(Some(occ)) => {
             let rendered = render_event(occ, &tz);
             Response::ok(
                 req_id,
                 serde_json::to_value(rendered).expect("EventJson serialization cannot fail"),
             )
         }
-        None => Response::err(req_id, "not_found", format!("event not found: {raw_id}")),
+        Ok(None) => Response::err(req_id, "not_found", format!("event not found: {raw_id}")),
+        Err(err) => store_error_response(req_id, err),
     }
 }
 
@@ -367,11 +374,14 @@ fn handle_free(req_id: String, params: &Map<String, Value>, store: &dyn Calendar
 
     let calendar_ids = match parse_calendar_filter(params, store) {
         Ok(ids) => ids,
-        Err((code, msg)) => return Response::err(req_id, code, msg),
+        Err(err) => return Response::err(req_id, err.code, err.message),
     };
 
     let tz = process_timezone();
-    let occs = store.occurrences_in_range(from, to, calendar_ids.as_deref(), &tz);
+    let occs = match store.occurrences_in_range(from, to, calendar_ids.as_deref(), &tz) {
+        Ok(occs) => occs,
+        Err(err) => return store_error_response(req_id, err),
+    };
     let slots: Vec<FreeSlotJson> =
         compute_free_slots(from, to, min_duration, all_day_blocks, &occs)
             .into_iter()
@@ -413,6 +423,7 @@ fn store_error_response(req_id: String, err: StoreError) -> Response {
     match err {
         StoreError::NotFound(msg) => Response::err(req_id, "not_found", msg),
         StoreError::InvalidInput(msg) => Response::err(req_id, "invalid_input", msg),
+        StoreError::Calendar(msg) => Response::err(req_id, "calendar_error", msg),
     }
 }
 
@@ -448,7 +459,10 @@ fn handle_add(req_id: String, params: &Map<String, Value>, store: &dyn CalendarS
     let Some(calendar_query) = params.get("calendar").and_then(Value::as_str) else {
         return Response::err(req_id, "invalid_input", "missing or non-string `calendar`");
     };
-    let calendars = store.calendars();
+    let calendars = match store.calendars() {
+        Ok(cals) => cals,
+        Err(err) => return Response::err(req_id, err.code, err.message),
+    };
     let cal = match resolve_single_calendar(calendar_query, &calendars) {
         Ok(c) => c,
         Err((code, msg)) => return Response::err(req_id, code, msg),
@@ -633,7 +647,10 @@ fn handle_update(
                 "`changes.calendar` must be a string",
             );
         };
-        let calendars = store.calendars();
+        let calendars = match store.calendars() {
+            Ok(cals) => cals,
+            Err(err) => return Response::err(req_id, err.code, err.message),
+        };
         let cal = match resolve_single_calendar(cal_query, &calendars) {
             Ok(c) => c,
             Err((code, msg)) => return Response::err(req_id, code, msg),
@@ -839,14 +856,26 @@ fn handle_delete(
     }
 }
 
-pub fn handle(line: &[u8], store: &dyn CalendarStore, socket: SocketKind) -> Response {
+pub fn handle(
+    line: &[u8],
+    store: &dyn CalendarStore,
+    socket: SocketKind,
+) -> (&'static str, Response) {
     let val: Value = match serde_json::from_slice(line) {
         Ok(val) => val,
-        Err(e) => return Response::err("", "invalid_input", format!("invalid JSON request: {e}")),
+        Err(e) => {
+            return (
+                "invalid",
+                Response::err("", "invalid_input", format!("invalid JSON request: {e}")),
+            );
+        }
     };
 
     let Some(obj) = val.as_object() else {
-        return Response::err("", "invalid_input", "request must be a JSON object");
+        return (
+            "invalid",
+            Response::err("", "invalid_input", "request must be a JSON object"),
+        );
     };
 
     let id = match obj.get("id") {
@@ -858,17 +887,23 @@ pub fn handle(line: &[u8], store: &dyn CalendarStore, socket: SocketKind) -> Res
     match obj.get("v") {
         Some(v) if v.as_u64() == Some(u64::from(PROTOCOL_VERSION)) => {}
         Some(v) if v.is_i64() || v.is_u64() => {
-            return Response::err(
-                id,
-                "protocol_mismatch",
-                format!("unsupported protocol version {v}, daemon expects v{PROTOCOL_VERSION}"),
+            return (
+                "invalid",
+                Response::err(
+                    id,
+                    "protocol_mismatch",
+                    format!("unsupported protocol version {v}, daemon expects v{PROTOCOL_VERSION}"),
+                ),
             );
         }
         _ => {
-            return Response::err(
-                id,
-                "invalid_input",
-                "missing or non-integer protocol version `v`",
+            return (
+                "invalid",
+                Response::err(
+                    id,
+                    "invalid_input",
+                    "missing or non-integer protocol version `v`",
+                ),
             );
         }
     }
@@ -876,46 +911,79 @@ pub fn handle(line: &[u8], store: &dyn CalendarStore, socket: SocketKind) -> Res
     if let Some(id_val) = obj.get("id")
         && !id_val.is_string()
     {
-        return Response::err("", "invalid_input", "field `id` must be a string");
+        return (
+            "invalid",
+            Response::err("", "invalid_input", "field `id` must be a string"),
+        );
     }
 
     let Some(op) = obj.get("op").and_then(Value::as_str) else {
-        return Response::err(id, "invalid_input", "missing or non-string field `op`");
+        return (
+            "invalid",
+            Response::err(id, "invalid_input", "missing or non-string field `op`"),
+        );
     };
 
     let empty_params = Map::new();
     let params = match obj.get("params") {
         None => &empty_params,
         Some(Value::Object(map)) => map,
-        Some(_) => return Response::err(id, "invalid_input", "field `params` must be an object"),
+        Some(_) => {
+            return (
+                "invalid",
+                Response::err(id, "invalid_input", "field `params` must be an object"),
+            );
+        }
+    };
+
+    let op_label = match op {
+        "ping" => "ping",
+        "calendars" => "calendars",
+        "events" => "events",
+        "get" => "get",
+        "free" => "free",
+        "add" => "add",
+        "update" => "update",
+        "delete" => "delete",
+        _ => "invalid",
     };
 
     if matches!(op, "add" | "update" | "delete") {
         if socket == SocketKind::Read {
-            return Response::err(id, "invalid_input", "write op on read socket");
+            return (
+                op_label,
+                Response::err(id, "invalid_input", "write op on read socket"),
+            );
         }
         match config::writes_enabled() {
             Ok(true) => {}
             Ok(false) => {
-                return Response::err(id, "writes_disabled", "writes are disabled in config");
+                return (
+                    op_label,
+                    Response::err(id, "writes_disabled", "writes are disabled in config"),
+                );
             }
-            Err(err) => return Response::err(id, err.code, err.message),
+            Err(err) => return (op_label, Response::err(id, err.code, err.message)),
         }
     }
 
-    match op {
+    let response = match op {
         "ping" => Response::ok(
             id,
             json!({
                 "daemon": env!("CARGO_PKG_VERSION"),
                 "protocol": PROTOCOL_VERSION,
+                "calendar_access": store.calendar_access(),
                 "writes_enabled": config::writes_enabled().unwrap_or(false),
             }),
         ),
-        "calendars" => Response::ok(
-            id,
-            serde_json::to_value(store.calendars()).expect("Calendar serialization cannot fail"),
-        ),
+        "calendars" => match store.calendars() {
+            Ok(calendars) => Response::ok(
+                id,
+                serde_json::to_value(calendars).expect("Calendar serialization cannot fail"),
+            ),
+            Err(err) => Response::err(id, err.code, err.message),
+        },
         "events" => handle_events(id, params, store),
         "get" => handle_get(id, params, store),
         "free" => handle_free(id, params, store),
@@ -923,5 +991,139 @@ pub fn handle(line: &[u8], store: &dyn CalendarStore, socket: SocketKind) -> Res
         "update" => handle_update(id, params, store),
         "delete" => handle_delete(id, params, store),
         other => Response::err(id, "invalid_input", format!("unknown op: {other}")),
+    };
+
+    (op_label, response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::exit_code;
+
+    struct FailingStore;
+
+    impl CalendarStore for FailingStore {
+        fn calendars(&self) -> Result<Vec<Calendar>, ErrorBody> {
+            Ok(vec![Calendar {
+                id: "cal-1".to_string(),
+                title: "Home".to_string(),
+                source: "Local".to_string(),
+                source_type: "local".to_string(),
+                color: "#007AFF".to_string(),
+                writable: true,
+                default: true,
+            }])
+        }
+
+        fn calendar_access(&self) -> &'static str {
+            "granted"
+        }
+
+        fn occurrences_in_range(
+            &self,
+            _from: Timestamp,
+            _to: Timestamp,
+            _calendar_ids: Option<&[String]>,
+            _display_tz: &TimeZone,
+        ) -> Result<Vec<EventOccurrence>, StoreError> {
+            Err(StoreError::Calendar(
+                "events is not implemented on EventKit yet".into(),
+            ))
+        }
+
+        fn get_event(
+            &self,
+            _series_id: &str,
+            _occurrence_start: Option<Timestamp>,
+            _display_tz: &TimeZone,
+        ) -> Result<Option<EventOccurrence>, StoreError> {
+            Err(StoreError::Calendar(
+                "get is not implemented on EventKit yet".into(),
+            ))
+        }
+
+        fn create_event(
+            &self,
+            _event: NewEvent,
+            _display_tz: &TimeZone,
+        ) -> Result<EventOccurrence, StoreError> {
+            Err(StoreError::Calendar(
+                "add is not implemented on EventKit yet".into(),
+            ))
+        }
+
+        fn update_event(
+            &self,
+            _series_id: &str,
+            _occurrence_start: Option<Timestamp>,
+            _changes: EventChanges,
+            _span: WriteSpan,
+            _display_tz: &TimeZone,
+        ) -> Result<EventOccurrence, StoreError> {
+            Err(StoreError::Calendar(
+                "update is not implemented on EventKit yet".into(),
+            ))
+        }
+
+        fn delete_event(
+            &self,
+            _series_id: &str,
+            _occurrence_start: Option<Timestamp>,
+            _span: WriteSpan,
+            _display_tz: &TimeZone,
+        ) -> Result<(), StoreError> {
+            Err(StoreError::Calendar(
+                "delete is not implemented on EventKit yet".into(),
+            ))
+        }
+    }
+
+    #[test]
+    fn calendar_store_errors_map_to_calendar_error_and_op_labels() {
+        let store = FailingStore;
+        let cases = [
+            (
+                "events",
+                r#"{"v":1,"id":"1","op":"events","params":{"from":"2030-01-01T00:00:00Z","to":"2030-01-02T00:00:00Z"}}"#,
+            ),
+            (
+                "get",
+                r#"{"v":1,"id":"2","op":"get","params":{"id":"evt-1"}}"#,
+            ),
+            (
+                "free",
+                r#"{"v":1,"id":"3","op":"free","params":{"from":"2030-01-01T00:00:00Z","to":"2030-01-02T00:00:00Z","duration_seconds":1800}}"#,
+            ),
+        ];
+
+        for (expected_op, req) in cases {
+            let (op, resp) = handle(req.as_bytes(), &store, SocketKind::Read);
+            assert_eq!(op, expected_op);
+            assert!(!resp.ok);
+            let err = resp.error.expect("error body");
+            assert_eq!(err.code, "calendar_error");
+            assert_eq!(exit_code(&err.code), 16);
+        }
+
+        let delete_params = json!({"id": "evt-1"});
+        let resp = handle_delete(
+            "4".to_string(),
+            delete_params.as_object().expect("object"),
+            &store,
+        );
+        assert!(!resp.ok);
+        let err = resp.error.expect("error body");
+        assert_eq!(err.code, "calendar_error");
+        assert_eq!(exit_code(&err.code), 16);
+
+        let (op, resp) = handle(
+            br#"{"v":1,"id":"5","op":"delete","params":{"id":"evt-1"}}"#,
+            &store,
+            SocketKind::Read,
+        );
+        assert_eq!(op, "delete");
+        assert!(!resp.ok);
+        assert_eq!(resp.error.expect("error body").code, "invalid_input");
     }
 }
