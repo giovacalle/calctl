@@ -1,140 +1,19 @@
+mod common;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind as IoErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_calctl");
-const MAX_REQUEST_BYTES: usize = 1_048_576;
-
-struct Daemon {
-    child: Child,
-    dir: TempDir,
-}
-
-impl Daemon {
-    fn start() -> Self {
-        let dir = temp_socket_dir();
-        let child = Command::new(BIN)
-            .args(["daemon", "serve", "--socket-dir"])
-            .arg(dir.path())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn calctl daemon serve");
-        Self::wait_ready(child, dir)
-    }
-
-    fn start_via_env() -> Self {
-        let dir = temp_socket_dir();
-        let child = Command::new(BIN)
-            .args(["daemon", "serve"])
-            .env("CALCTL_SOCKET", dir.path())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn calctl daemon serve via env");
-        Self::wait_ready(child, dir)
-    }
-
-    fn wait_ready(mut child: Child, dir: TempDir) -> Self {
-        let sock_path = dir.path().join("read.sock");
-        let deadline = Instant::now() + Duration::from_secs(5);
-
-        loop {
-            if let Some(status) = child.try_wait().expect("poll daemon child") {
-                panic!("daemon exited before becoming ready: {status}");
-            }
-
-            if let Ok(resp) = raw_request(
-                &sock_path,
-                r#"{"v":1,"id":"ready","op":"ping","params":{}}"#,
-            ) && resp["ok"] == true
-            {
-                return Self { child, dir };
-            }
-
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!(
-                    "timed out waiting for daemon readiness on {}",
-                    sock_path.display()
-                );
-            }
-
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    fn socket_dir(&self) -> &Path {
-        self.dir.path()
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn raw_request(sock_path: &Path, line: &str) -> Result<Value, String> {
-    let mut stream = UnixStream::connect(sock_path).map_err(|e| format!("connect: {e}"))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .map_err(|e| format!("set_read_timeout: {e}"))?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(2)))
-        .map_err(|e| format!("set_write_timeout: {e}"))?;
-
-    stream
-        .write_all(line.as_bytes())
-        .map_err(|e| format!("write: {e}"))?;
-    stream
-        .write_all(b"\n")
-        .map_err(|e| format!("write newline: {e}"))?;
-    stream.flush().map_err(|e| format!("flush: {e}"))?;
-
-    let mut reader = BufReader::new(stream);
-    let mut resp = String::new();
-    let n = reader
-        .read_line(&mut resp)
-        .map_err(|e| format!("read_line: {e}"))?;
-    if n == 0 {
-        return Err("EOF before response".to_string());
-    }
-    serde_json::from_str(&resp).map_err(|e| format!("parse JSON ({e}): {resp:?}"))
-}
-
-fn temp_socket_dir() -> TempDir {
-    tempfile::Builder::new()
-        .prefix("cc-")
-        .tempdir()
-        .expect("create tempdir")
-}
-
-fn run_calctl(args: &[&str], socket_dir: &Path) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .env("CALCTL_SOCKET", socket_dir)
-        .output()
-        .expect("run calctl")
-}
-
-fn parse_stderr_error(output: &Output) -> Value {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let json: Value = serde_json::from_str(&stderr)
-        .unwrap_or_else(|e| panic!("stderr is not valid JSON ({e}): {stderr:?}"));
-    json
-}
+use common::{
+    BIN, Daemon, MAX_REQUEST_BYTES, parse_stderr_error, raw_request, run_calctl, temp_socket_dir,
+};
 
 #[test]
 fn missing_socket_exits_10() {

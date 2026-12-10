@@ -1,4 +1,6 @@
 use block2::RcBlock;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::Bool;
 use objc2_core_graphics::{CGColor, CGColorRenderingIntent, CGColorSpace, kCGColorSpaceSRGB};
@@ -6,7 +8,9 @@ use objc2_event_kit::{EKAuthorizationStatus, EKEntityType, EKEventStore, EKSourc
 use objc2_foundation::NSError;
 
 use crate::protocol::ErrorBody;
-use crate::store::{Calendar, CalendarStore};
+use crate::store::{
+    Calendar, CalendarStore, EventChanges, EventOccurrence, NewEvent, StoreError, WriteSpan,
+};
 
 pub struct EventKitStore;
 
@@ -141,6 +145,64 @@ impl CalendarStore for EventKitStore {
         });
 
         Ok(calendars)
+    }
+
+    fn occurrences_in_range(
+        &self,
+        _from: Timestamp,
+        _to: Timestamp,
+        _calendar_ids: Option<&[String]>,
+        _display_tz: &TimeZone,
+    ) -> Result<Vec<EventOccurrence>, StoreError> {
+        Err(StoreError::Calendar(
+            "events is not implemented on EventKit yet".into(),
+        ))
+    }
+
+    fn get_event(
+        &self,
+        _series_id: &str,
+        _occurrence_start: Option<Timestamp>,
+        _display_tz: &TimeZone,
+    ) -> Result<Option<EventOccurrence>, StoreError> {
+        Err(StoreError::Calendar(
+            "get is not implemented on EventKit yet".into(),
+        ))
+    }
+
+    fn create_event(
+        &self,
+        _event: NewEvent,
+        _display_tz: &TimeZone,
+    ) -> Result<EventOccurrence, StoreError> {
+        Err(StoreError::Calendar(
+            "add is not implemented on EventKit yet".into(),
+        ))
+    }
+
+    fn update_event(
+        &self,
+        _series_id: &str,
+        _occurrence_start: Option<Timestamp>,
+        _changes: EventChanges,
+        _span: WriteSpan,
+        _display_tz: &TimeZone,
+    ) -> Result<EventOccurrence, StoreError> {
+        Err(StoreError::Calendar(
+            "update is not implemented on EventKit yet".into(),
+        ))
+    }
+
+    fn delete_event(
+        &self,
+        _series_id: &str,
+        _occurrence_start: Option<Timestamp>,
+        _span: WriteSpan,
+        _display_tz: &TimeZone,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Calendar(
+            "delete is not implemented on EventKit yet".into(),
+        ))
     }
 }
 

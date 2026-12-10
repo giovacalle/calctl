@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::core;
+use crate::core::{self, SocketKind};
 use crate::protocol::{ErrorBody, MAX_REQUEST_BYTES, Response};
 use crate::store::CalendarStore;
 
@@ -206,6 +206,7 @@ fn write_response(writer: &mut BufWriter<UnixStream>, response: &Response) -> st
 fn handle_connection(
     stream: UnixStream,
     store: &dyn CalendarStore,
+    socket: SocketKind,
     activity: &ActivityTracker,
     logger: &LogSink,
     read_timeout: Duration,
@@ -243,7 +244,7 @@ fn handle_connection(
             if buf.ends_with(b"\r") {
                 buf.pop();
             }
-            let (op, response) = core::handle(&buf, store);
+            let (op, response) = core::handle(&buf, store, socket);
             let outcome = response_outcome(&response);
             let write_res = write_response(&mut writer, &response);
             logger.log_event(op, started.elapsed(), outcome);
@@ -266,7 +267,7 @@ fn handle_connection(
             if buf.ends_with(b"\r") {
                 buf.pop();
             }
-            let (op, response) = core::handle(&buf, store);
+            let (op, response) = core::handle(&buf, store, socket);
             let outcome = response_outcome(&response);
             let _ = write_response(&mut writer, &response);
             logger.log_event(op, started.elapsed(), outcome);
@@ -279,6 +280,7 @@ fn handle_connection(
 fn accept_loop(
     listener: UnixListener,
     store: Arc<dyn CalendarStore>,
+    socket: SocketKind,
     activity: Arc<ActivityTracker>,
     logger: Arc<LogSink>,
     read_timeout: Duration,
@@ -296,6 +298,7 @@ fn accept_loop(
             handle_connection(
                 stream,
                 store.as_ref(),
+                socket,
                 &activity_ref,
                 logger_ref.as_ref(),
                 read_timeout,
@@ -346,6 +349,7 @@ pub fn spawn_listeners(
             accept_loop(
                 write_listener,
                 write_store,
+                SocketKind::Write,
                 write_activity,
                 write_logger,
                 read_timeout,
@@ -360,7 +364,16 @@ pub fn spawn_listeners(
 
     let read_thread = thread::Builder::new()
         .name("calctl-read-accept".to_string())
-        .spawn(move || accept_loop(read_listener, store, activity, logger, read_timeout))
+        .spawn(move || {
+            accept_loop(
+                read_listener,
+                store,
+                SocketKind::Read,
+                activity,
+                logger,
+                read_timeout,
+            )
+        })
         .map_err(|e| {
             ErrorBody::new(
                 "daemon_unavailable",

@@ -31,6 +31,31 @@ On first install, `calctl` generates a local self-signed code-signing certificat
 
 Because the password lives on disk under your user account, any process already running as your macOS user can read it and sign another binary that inherits the `calctl` Calendar grant. This adds no privilege beyond what same-user code execution already permits.
 
+## Remote use
+
+To run `calctl` from another machine (such as a Linux host) against the daemon on your Mac over SSH:
+
+1. Ensure `calctl` is on the Mac's non-interactive SSH `PATH`. Verify from the client machine:
+
+   ```sh
+   ssh <host> command -v calctl
+   ```
+
+   If this fails, add the directory containing `calctl` (for example `~/.cargo/bin`) to the non-interactive SSH `PATH` on the Mac (such as in `~/.zshenv` or via a symlink in `/usr/local/bin` or `/opt/homebrew/bin`).
+
+2. Set the calendar host in `~/.config/calctl/config.toml` (or `$XDG_CONFIG_HOME/calctl/config.toml`):
+
+   ```toml
+   host = "my-mac"
+   ```
+
+3. Environment overrides:
+
+   - `CALCTL_HOST`: overrides `host` from `config.toml` for the invocation (an empty value is treated as unset).
+   - `CALCTL_SSH`: overrides the SSH command (default `ssh`, split on ASCII whitespace, e.g. `CALCTL_SSH="ssh -o BatchMode=yes"`).
+
+When a host is configured, `calctl` forwards commands (other than `daemon`, `--help`, and no-arg invocations) over SSH with every argument POSIX-shell-quoted and returns the remote stdout, stderr, and exit code. If SSH cannot reach the host (exit 255 or spawn failure), `calctl` prints a JSON `host_unreachable` error on stderr and exits with code `20`.
+
 ## License
 
 Licensed under either of
