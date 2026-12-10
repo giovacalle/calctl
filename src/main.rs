@@ -1,7 +1,9 @@
 mod client;
 mod core;
 mod daemon;
+mod dates;
 mod protocol;
+mod rrule;
 mod store;
 
 use std::io::{self, Write};
@@ -12,6 +14,7 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand, error::ErrorKind};
 use serde_json::{Value, json};
 
+use crate::dates::{format_timestamp_in_tz, parse_date_input, process_timezone, today_in};
 use crate::protocol::{ErrorBody, ErrorEnvelope, exit_code};
 use crate::store::InMemoryStore;
 
@@ -30,6 +33,29 @@ enum Command {
     Version,
     /// List calendars
     Calendars,
+    /// List events in a date range
+    Events {
+        /// Range start (default: today)
+        #[arg(long)]
+        from: Option<String>,
+        /// Range end (default: +7d)
+        #[arg(long)]
+        to: Option<String>,
+        /// Filter by calendar id or title (repeatable)
+        #[arg(long = "calendar")]
+        calendars: Vec<String>,
+        /// Case-insensitive substring search in title, location, and notes
+        #[arg(long)]
+        search: Option<String>,
+        /// Maximum number of events to return
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Get a single event or occurrence by id
+    Get {
+        /// Event id or occurrence id (<seriesId>@<UTC start>)
+        id: String,
+    },
     /// Manage the local daemon
     Daemon {
         #[command(subcommand)]
@@ -89,6 +115,47 @@ fn run(command: Command) -> Result<Option<Value>, ErrorBody> {
             })))
         }
         Command::Calendars => client::send_read("calendars", json!({})).map(Some),
+        Command::Events {
+            from,
+            to,
+            calendars,
+            search,
+            limit,
+        } => {
+            if limit == Some(0) {
+                return Err(ErrorBody::new(
+                    "invalid_input",
+                    "`--limit` must be at least 1",
+                ));
+            }
+
+            let tz = process_timezone();
+            let today = today_in(&tz);
+            let from_raw = from.as_deref().unwrap_or("today");
+            let to_raw = to.as_deref().unwrap_or("+7d");
+
+            let from_ts = parse_date_input(from_raw, &tz, today, false)
+                .map_err(|e| ErrorBody::new("invalid_input", e))?;
+            let to_ts = parse_date_input(to_raw, &tz, today, true)
+                .map_err(|e| ErrorBody::new("invalid_input", e))?;
+
+            if from_ts >= to_ts {
+                return Err(ErrorBody::new(
+                    "invalid_input",
+                    "invalid range: `--from` must be before `--to`",
+                ));
+            }
+
+            let params = json!({
+                "from": format_timestamp_in_tz(from_ts, &tz),
+                "to": format_timestamp_in_tz(to_ts, &tz),
+                "calendars": calendars,
+                "search": search,
+                "limit": limit,
+            });
+            client::send_read("events", params).map(Some)
+        }
+        Command::Get { id } => client::send_read("get", json!({ "id": id })).map(Some),
         Command::Daemon {
             command: DaemonCommand::Serve { socket_dir },
         } => {
