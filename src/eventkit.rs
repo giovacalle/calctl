@@ -113,7 +113,7 @@ impl CalendarStore for EventKitStore {
             let ek_calendars = unsafe { store.calendarsForEntityType(EKEntityType::Event) };
 
             let mut out = Vec::with_capacity(ek_calendars.count());
-            for cal in ek_calendars.iter() {
+            for cal in ek_calendars.to_vec() {
                 let id = unsafe { cal.calendarIdentifier() }.to_string();
                 let title = unsafe { cal.title() }.to_string();
                 let (source, source_type) = match unsafe { cal.source() } {
