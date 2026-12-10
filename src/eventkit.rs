@@ -524,6 +524,56 @@ fn clone_ek_rule_with(
     Ok(cloned)
 }
 
+/// Re-expresses the date-based end of a series' kept rule when an update switches it
+/// between all-day and timed. EventKit keeps an all-day series' end as the floating
+/// end of its last day (23:59:59 read as UTC) and a timed series' end as an instant,
+/// so the old value would move the last occurrence by up to a day. The last day is
+/// kept and written the way `rrule_to_ek_rule` writes a date-only `UNTIL`.
+///
+/// `planned` is the rule the update already plans to set, or `None` when it keeps the
+/// series' rule (`orig_rules`) as is. Returns the rule to set, or `None` to keep it.
+fn refit_rule_end_for_all_day_switch(
+    planned: Option<Retained<EKRecurrenceRule>>,
+    orig_rules: Option<&NSArray<EKRecurrenceRule>>,
+    was_all_day: bool,
+    is_all_day: bool,
+    display_tz: &TimeZone,
+) -> Result<Option<Retained<EKRecurrenceRule>>, StoreError> {
+    if was_all_day == is_all_day {
+        return Ok(planned);
+    }
+    let base = match &planned {
+        Some(rule) => rule.clone(),
+        None => match orig_rules.map(|rules| rules.to_vec()).as_deref() {
+            Some([only]) => only.clone(),
+            _ => return Ok(planned),
+        },
+    };
+    let Some(end) = (unsafe { base.recurrenceEnd() }) else {
+        return Ok(planned);
+    };
+    if unsafe { end.occurrenceCount() } > 0 {
+        return Ok(planned);
+    }
+    let Some(end_date) = (unsafe { end.endDate() }) else {
+        return Ok(planned);
+    };
+    let end_ts = nsdate_to_timestamp(&end_date)?;
+    let last_day = if was_all_day {
+        TimeZone::UTC.to_datetime(end_ts).date()
+    } else {
+        display_tz.to_datetime(end_ts).date()
+    };
+    let new_end_ts = display_tz
+        .to_timestamp(last_day.at(23, 59, 59, 0))
+        .map_err(|e| {
+            StoreError::InvalidInput(format!("cannot resolve UNTIL date {last_day}: {e}"))
+        })?;
+    let new_end =
+        unsafe { EKRecurrenceEnd::recurrenceEndWithEndDate(&timestamp_to_nsdate(new_end_ts)) };
+    clone_ek_rule_with(&base, None, Some(Some(&new_end))).map(Some)
+}
+
 fn shifted_days_for_ek_rule(
     orig: &EKRecurrenceRule,
     wd_shift: Option<(Weekday, Weekday)>,
@@ -1774,7 +1824,7 @@ impl CalendarStore for EventKitStore {
                         let wd_shift = (new_wd != old_wd).then_some((old_wd, new_wd));
 
                         let orig_rules = unsafe { master.recurrenceRules() };
-                        let tail_ek_rule = plan_future_ek_rule(
+                        let mut tail_ek_rule = plan_future_ek_rule(
                             orig_rules.as_deref(),
                             &changes.recurrence,
                             &master_sched,
@@ -1782,6 +1832,15 @@ impl CalendarStore for EventKitStore {
                             wd_shift,
                             display_tz,
                         )?;
+                        if changes.recurrence.is_none() {
+                            tail_ek_rule = refit_rule_end_for_all_day_switch(
+                                tail_ek_rule,
+                                orig_rules.as_deref(),
+                                matches!(target_sched, EkSchedule::AllDay { .. }),
+                                matches!(new_sched, EkSchedule::AllDay { .. }),
+                                display_tz,
+                            )?;
+                        }
 
                         // Snapshot the expected RRULE string and an unattached copy BEFORE
                         // attaching `tail_ek_rule` to `target`: EventKit mutates an attached
@@ -1878,12 +1937,22 @@ impl CalendarStore for EventKitStore {
                         )?;
 
                         let orig_rules = unsafe { master.recurrenceRules() };
-                        let new_rule_change = plan_all_ek_rule(
+                        let mut new_rule_change = plan_all_ek_rule(
                             orig_rules.as_deref(),
                             &changes.recurrence,
                             wd_shift,
                             display_tz,
                         )?;
+                        if changes.recurrence.is_none() {
+                            new_rule_change = refit_rule_end_for_all_day_switch(
+                                new_rule_change.flatten(),
+                                orig_rules.as_deref(),
+                                matches!(master_sched, EkSchedule::AllDay { .. }),
+                                matches!(new_master_sched, EkSchedule::AllDay { .. }),
+                                display_tz,
+                            )?
+                            .map(Some);
+                        }
 
                         write_ek_schedule(&master, &new_master_sched, display_tz)?;
                         apply_ek_field_changes(&master, target_cal.as_deref(), &changes)?;

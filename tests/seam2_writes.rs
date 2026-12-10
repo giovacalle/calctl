@@ -635,6 +635,29 @@ fn update_span_future_on_open_ended_weekly_keeps_byday(h: &Harness) {
 }
 
 fn switching_all_day_keeps_until_rendering_in_step(h: &Harness) {
+    let starts = |series_id: &str| -> Vec<Value> {
+        let events = h.run_json(&[
+            "events",
+            "--from",
+            "2030-03-30",
+            "--to",
+            "2030-04-10",
+            "--calendar",
+            h.calendar_id(),
+        ]);
+        events
+            .as_array()
+            .expect("events array")
+            .iter()
+            .filter(|e| e["series_id"] == series_id)
+            .map(|e| e["start"].clone())
+            .collect()
+    };
+    let timed_until = format!(
+        "FREQ=DAILY;UNTIL={}",
+        utc_rrule_stamp(h.local_ts(2030, 4, 5, 23, 59, 59))
+    );
+
     let daily = h.run_json(&[
         "add",
         "--calendar",
@@ -650,7 +673,8 @@ fn switching_all_day_keeps_until_rendering_in_step(h: &Harness) {
     assert_eq!(daily["recurrence"], "FREQ=DAILY;UNTIL=20300405");
     let series_id = daily["series_id"].as_str().expect("series_id");
 
-    // All-day to timed: the date-only UNTIL becomes the end of that day, in UTC.
+    // All-day to timed: the date-only UNTIL becomes the end of that day, in UTC, and
+    // the series still ends on that day (an early start must not spill past it).
     let timed = h.run_json(&[
         "update",
         series_id,
@@ -659,16 +683,16 @@ fn switching_all_day_keeps_until_rendering_in_step(h: &Harness) {
         "--all-day",
         "false",
         "--start",
-        "2030-04-01T09:00",
+        "2030-04-01T01:00",
         "--duration",
         "30m",
     ]);
+    assert_eq!(timed["recurrence"], timed_until);
     assert_eq!(
-        timed["recurrence"],
-        format!(
-            "FREQ=DAILY;UNTIL={}",
-            utc_rrule_stamp(h.local_ts(2030, 4, 5, 23, 59, 59))
-        )
+        starts(series_id),
+        (1..=5)
+            .map(|d| json!(h.fmt_local(2030, 4, d, 1, 0, 0)))
+            .collect::<Vec<_>>()
     );
 
     // Timed back to all-day: UNTIL is a date again.
@@ -682,6 +706,36 @@ fn switching_all_day_keeps_until_rendering_in_step(h: &Harness) {
         "2030-04-01",
     ]);
     assert_eq!(all_day["recurrence"], "FREQ=DAILY;UNTIL=20300405");
+    assert_eq!(
+        starts(series_id),
+        (1..=5)
+            .map(|d| json!(h.fmt_local(2030, 4, d, 0, 0, 0)))
+            .collect::<Vec<_>>()
+    );
+
+    // A future split that turns the tail timed fits the tail's UNTIL the same way.
+    let third_id = format!("{series_id}@{}", h.local_ts(2030, 4, 3, 0, 0, 0));
+    let tail = h.run_json(&[
+        "update",
+        &third_id,
+        "--span",
+        "future",
+        "--all-day",
+        "false",
+        "--start",
+        "2030-04-03T01:00",
+        "--duration",
+        "30m",
+    ]);
+    assert_eq!(tail["recurrence"], timed_until);
+    let tail_id = tail["series_id"].as_str().expect("tail series_id");
+    assert_ne!(tail_id, series_id);
+    assert_eq!(
+        starts(tail_id),
+        (3..=5)
+            .map(|d| json!(h.fmt_local(2030, 4, d, 1, 0, 0)))
+            .collect::<Vec<_>>()
+    );
 }
 
 fn update_span_all_changes_series(h: &Harness) {
