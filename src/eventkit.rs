@@ -403,13 +403,48 @@ fn ek_event_occurrence_start(
     }
 }
 
+fn strip_detached_rid(raw_id: &str) -> &str {
+    if let Some((base, rid)) = raw_id.rsplit_once("/RID=")
+        && !base.is_empty()
+        && !rid.is_empty()
+        && rid
+            .strip_prefix('-')
+            .unwrap_or(rid)
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+    {
+        base
+    } else {
+        raw_id
+    }
+}
+
+fn ek_event_series_id(ev: &EKEvent) -> Option<String> {
+    let raw = unsafe { ev.eventIdentifier() }?.to_string();
+    if unsafe { ev.isDetached() } {
+        Some(strip_detached_rid(&raw).to_string())
+    } else {
+        Some(raw)
+    }
+}
+
+fn ek_event_matches_series(ev: &EKEvent, series_id: &str) -> bool {
+    let Some(raw) = (unsafe { ev.eventIdentifier() }).map(|s| s.to_string()) else {
+        return false;
+    };
+    if raw == series_id {
+        return true;
+    }
+    unsafe { ev.isDetached() }
+    &&strip_detached_rid(&raw) == series_id
+}
+
 fn ek_event_to_occurrence(
     store: &EKEventStore,
     ev: &EKEvent,
     display_tz: &TimeZone,
 ) -> Result<EventOccurrence, StoreError> {
-    let series_id = unsafe { ev.eventIdentifier() }
-        .map(|s| s.to_string())
+    let series_id = ek_event_series_id(ev)
         .ok_or_else(|| StoreError::Calendar("EventKit event has no eventIdentifier".to_string()))?;
 
     let all_day = unsafe { ev.isAllDay() };
@@ -479,6 +514,10 @@ fn ek_event_to_occurrence(
             alarms.push(minutes);
         }
     }
+    // EventKit stores alarms in an unordered set (Core Data / NSSet), so consecutive
+    // reads of the same event can return alarms in different orders. Sort canonically
+    // so read-back output is deterministic.
+    alarms.sort_unstable();
 
     let mut attendees = Vec::new();
     if let Some(ek_attendees) = unsafe { ev.attendees() } {
@@ -565,10 +604,7 @@ fn find_ek_occurrence_in_window(
     let to = target.checked_add(delta).unwrap_or(Timestamp::MAX);
 
     for ev in query_ek_events_windowed(store, from, to, None) {
-        let Some(ev_id) = (unsafe { ev.eventIdentifier() }) else {
-            continue;
-        };
-        if ev_id.to_string() != series_id {
+        if !ek_event_matches_series(&ev, series_id) {
             continue;
         }
         let all_day = unsafe { ev.isAllDay() };
@@ -609,10 +645,7 @@ fn find_first_remaining_ek_occurrence(
             .unwrap_or(Timestamp::MAX);
         let mut best: Option<(Option<Timestamp>, Retained<EKEvent>)> = None;
         for ev in query_ek_events_windowed(store, search_start, search_end, None) {
-            let Some(ev_id) = (unsafe { ev.eventIdentifier() }) else {
-                continue;
-            };
-            if ev_id.to_string() != series_id {
+            if !ek_event_matches_series(&ev, series_id) {
                 continue;
             }
             let all_day = unsafe { ev.isAllDay() };
@@ -1883,6 +1916,15 @@ mod tests {
                 other => panic!("expected StoreError::Calendar, got {other:?}"),
             }
         });
+    }
+
+    #[test]
+    fn strip_detached_rid_removes_numeric_rid_suffix_only() {
+        assert_eq!(strip_detached_rid("CAL:EVT/RID=916300800"), "CAL:EVT");
+        assert_eq!(strip_detached_rid("CAL:EVT/RID=-42"), "CAL:EVT");
+        assert_eq!(strip_detached_rid("CAL:EVT"), "CAL:EVT");
+        assert_eq!(strip_detached_rid("CAL:EVT/RID=abc"), "CAL:EVT/RID=abc");
+        assert_eq!(strip_detached_rid("/RID=123"), "/RID=123");
     }
 
     #[test]

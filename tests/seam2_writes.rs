@@ -415,7 +415,16 @@ fn update_changes_only_passed_fields(h: &Harness) {
     assert!(cleared["location"].is_null());
     assert!(cleared["notes"].is_null());
     assert!(cleared["url"].is_null());
-    assert_eq!(cleared["alarms"], json!([15, 5]));
+    // EventKit stores alarms in an unordered set (normalized to ascending order by the adapter),
+    // while InMemoryStore preserves insertion order. Verify the exact set of replaced alarms.
+    let mut alarms: Vec<i64> = cleared["alarms"]
+        .as_array()
+        .expect("alarms array")
+        .iter()
+        .map(|v| v.as_i64().expect("alarm minutes"))
+        .collect();
+    alarms.sort_unstable();
+    assert_eq!(alarms, vec![5, 15]);
 
     let fetched = h.run_json(&["get", dentist_id]);
     assert_eq!(fetched, cleared);
