@@ -9,7 +9,8 @@ use crate::protocol::ErrorBody;
 
 /// Returns true when the invocation must stay local instead of forwarding over SSH:
 /// invocations without a subcommand (empty args, `--help`, `--version`, top-level
-/// flags) and the `daemon` subcommand.
+/// flags) and the `daemon` subcommand. Help for a subcommand is detected separately
+/// with clap in `main`.
 pub fn should_handle_locally(args: &[OsString]) -> bool {
     let first_subcommand = args.iter().find(|arg| !arg.as_bytes().starts_with(b"-"));
     match first_subcommand {

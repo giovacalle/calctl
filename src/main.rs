@@ -636,9 +636,22 @@ fn run(command: Command) -> Result<Option<Value>, ErrorBody> {
     }
 }
 
+/// True when local clap parsing ends in printing help or version: `<command> -h`,
+/// `<command> --help` and `help [<command>]`. Such invocations print the local
+/// binary's help and never reach SSH. A `-h`/`--help` that clap reads as an option
+/// value, as an argument after `--`, or that ends in a usage error is not a help
+/// request, so the command is forwarded as usual.
+fn is_help_request(raw_args: &[OsString]) -> bool {
+    let argv = std::iter::once(OsString::from("calctl")).chain(raw_args.iter().cloned());
+    matches!(
+        Cli::try_parse_from(argv),
+        Err(err) if matches!(err.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion)
+    )
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if !remote::should_handle_locally(&raw_args) {
+    if !remote::should_handle_locally(&raw_args) && !is_help_request(&raw_args) {
         match config::resolve_host() {
             Ok(Some(host)) => {
                 return match remote::exec(&host, &raw_args) {

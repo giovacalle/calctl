@@ -576,3 +576,112 @@ fn non_utf8_remote_arg_exits_14() {
     let err = parse_stderr_error(&out);
     assert_eq!(err["error"]["code"], "invalid_input");
 }
+
+/// A fake `CALCTL_SSH` that appends one line per call (its arguments) to a calls file
+/// and exits 99, so a test can tell "forwarded" from "handled locally".
+struct RecordingSsh {
+    dir: TempDir,
+}
+
+impl RecordingSsh {
+    fn new() -> Self {
+        let dir = temp_socket_dir();
+        let calls = dir.path().join("calls.txt");
+        write_executable(
+            &dir.path().join("recording-ssh"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 99\n",
+                calls.display()
+            ),
+        );
+        Self { dir }
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        let sock_dir = temp_socket_dir();
+        let ssh = self.dir.path().join("recording-ssh");
+        run_calctl_env(
+            args,
+            sock_dir.path(),
+            &[
+                ("CALCTL_HOST", "mac"),
+                ("CALCTL_SSH", ssh.to_str().expect("utf8 path")),
+            ],
+        )
+    }
+
+    fn calls(&self) -> Vec<String> {
+        fs::read_to_string(self.dir.path().join("calls.txt"))
+            .map(|s| s.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+}
+
+#[test]
+fn subcommand_help_stays_local_with_host_set() {
+    let ssh = RecordingSsh::new();
+    let cases: [(&[&str], &str); 6] = [
+        (&["events", "--help"], "Usage: calctl events"),
+        (&["events", "-h"], "Usage: calctl events"),
+        (&["add", "--help"], "Usage: calctl add"),
+        (&["help", "events"], "Usage: calctl events"),
+        (&["--human", "free", "-h"], "Usage: calctl free"),
+        (&["help"], "Usage: calctl"),
+    ];
+    for (args, expected) in cases {
+        let out = ssh.run(args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(expected), "{args:?} stdout: {stdout}");
+        assert!(ssh.calls().is_empty(), "{args:?} must not invoke SSH");
+    }
+}
+
+#[test]
+fn help_text_inside_values_is_still_forwarded() {
+    let ssh = RecordingSsh::new();
+    // A value that merely contains help text, an argument after `--`, a value clap
+    // takes as an option value (`--duration` accepts hyphen values), and a value
+    // that clap rejects as a missing option value: none of these asks for help
+    // locally, so all of them are forwarded and the remote reports the outcome.
+    let cases: [&[&str]; 5] = [
+        &[
+            "add",
+            "--calendar",
+            "Home",
+            "--title",
+            "see --help",
+            "--start",
+            "today",
+        ],
+        &["get", "--", "--help"],
+        &[
+            "add",
+            "--calendar",
+            "Home",
+            "--title",
+            "T",
+            "--start",
+            "today",
+            "--duration",
+            "--help",
+        ],
+        &["add", "--title", "--help"],
+        &["update", "x", "--title", "-h"],
+    ];
+    for (idx, args) in cases.iter().enumerate() {
+        let out = ssh.run(args);
+        assert_eq!(
+            out.status.code(),
+            Some(99),
+            "{args:?} must be forwarded; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(ssh.calls().len(), idx + 1, "{args:?} must invoke SSH once");
+    }
+}
