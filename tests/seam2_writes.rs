@@ -381,6 +381,32 @@ fn delete_returns_id_and_span(h: &Harness) {
         parse_stderr_error(&after_offsite)["error"]["code"],
         "not_found"
     );
+
+    // A bare series id with the default `--span this` deletes the first occurrence and
+    // reports that occurrence's id, not the series id it was given.
+    let standup = add_standup(h, h.calendar_id());
+    let series_id = standup["series_id"].as_str().expect("series_id");
+    let first_id = format!("{series_id}@{}", h.local_ts(2030, 1, 7, 9, 0, 0));
+    let res_bare = h.run_json(&["delete", series_id]);
+    assert_eq!(
+        res_bare,
+        json!({
+            "deleted": first_id,
+            "span": "this"
+        })
+    );
+    let after_first = h.run(&["get", &first_id]);
+    assert_eq!(after_first.status.code(), Some(12));
+
+    // `--span all` on a bare series id still reports the series id.
+    let res_all_series = h.run_json(&["delete", series_id, "--span", "all"]);
+    assert_eq!(
+        res_all_series,
+        json!({
+            "deleted": series_id,
+            "span": "all"
+        })
+    );
 }
 
 fn update_changes_only_passed_fields(h: &Harness) {

@@ -871,21 +871,37 @@ fn handle_delete(
         return Response::err(req_id, "invalid_input", "missing or non-string `id`");
     };
     let tz = process_timezone();
-    let (series_id, occurrence_start, _) = match resolve_event_id_or_bare(raw_id, store, &tz) {
-        Ok(parsed) => parsed,
-        Err(err) => return store_error_response(req_id, err),
-    };
+    let (series_id, occurrence_start, preloaded) =
+        match resolve_event_id_or_bare(raw_id, store, &tz) {
+            Ok(parsed) => parsed,
+            Err(err) => return store_error_response(req_id, err),
+        };
 
     let (span, span_str) = match parse_span_param(params) {
         Ok(parsed) => parsed,
         Err(msg) => return Response::err(req_id, "invalid_input", msg),
     };
 
+    // A bare series id with `--span this` deletes one occurrence of a recurring
+    // series: report that occurrence's id rather than echoing the series id.
+    let deleted_id = if occurrence_start.is_none() && span == WriteSpan::This {
+        let target = match preloaded {
+            Some(occ) => Some(occ),
+            None => match store.get_event(series_id, None, &tz) {
+                Ok(found) => found,
+                Err(err) => return store_error_response(req_id, err),
+            },
+        };
+        target.map_or_else(|| raw_id.to_string(), |occ| occ.encoded_id())
+    } else {
+        raw_id.to_string()
+    };
+
     match store.delete_event(series_id, occurrence_start, span, &tz) {
         Ok(()) => Response::ok(
             req_id,
             json!({
-                "deleted": raw_id,
+                "deleted": deleted_id,
                 "span": span_str,
             }),
         ),
