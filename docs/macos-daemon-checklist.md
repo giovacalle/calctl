@@ -40,7 +40,7 @@ Manual verification steps for `calctl daemon install`, upgrade grant retention, 
    ```sh
    ./target/debug/calctl daemon status
    ```
-   Confirm exit `0`, `"agent_loaded": true`, `"calendar_access": "granted"`, and `"daemon_version"` matching `./target/debug/calctl --version`.
+   Confirm exit `0`, `"agent_loaded": true`, `"calendar_access": "granted"`, `"writes_enabled": true` (or `false` when `writes = false` is set in `~/.config/calctl/config.toml`), and `"daemon_version"` matching `./target/debug/calctl --version`.
 2. Inspect `~/Library/Application Support/calctl/daemon.log`:
    - Confirm file mode is `600` (`stat -f %Lp`).
    - Confirm every line is JSON with keys `ts`, `op`, `ms`, and `outcome` only, and contains no calendar titles or personal data.

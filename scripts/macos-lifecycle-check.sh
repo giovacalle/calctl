@@ -74,6 +74,7 @@ perl -MJSON::PP -e '
     die "daemon_version mismatch: got " . ($data->{daemon_version} // "null") . ", expected $expected_ver\n"
         unless defined $data->{daemon_version} && $data->{daemon_version} eq $expected_ver;
     die "calendar_access missing\n" unless defined $data->{calendar_access} && length($data->{calendar_access}) > 0;
+    die "writes_enabled is not a boolean\n" unless JSON::PP::is_bool($data->{writes_enabled});
 ' "$TMP_DIR/status.out" "$EXPECTED_VERSION"
 
 # 3. calendars without consent must exit 11 with permission_denied.
