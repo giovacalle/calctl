@@ -750,6 +750,11 @@ fn shift_single_byday(rule: &mut RRule, shift: Option<(Weekday, Weekday)>) {
     }
 }
 
+fn normalize_alarms(mut alarms: Vec<i64>) -> Vec<i64> {
+    alarms.sort_unstable();
+    alarms
+}
+
 struct StoreState {
     events: Vec<StoredEvent>,
     next_id: u64,
@@ -1350,7 +1355,7 @@ impl CalendarStore for InMemoryStore {
             url: event.url,
             recurrence: event.recurrence,
             rrule,
-            alarms: event.alarms,
+            alarms: normalize_alarms(event.alarms),
             attendees: vec![],
             organizer: None,
             availability: Availability::Busy,
@@ -1430,7 +1435,7 @@ impl CalendarStore for InMemoryStore {
                 candidate.url = url;
             }
             if let Some(alarms) = changes.alarms {
-                candidate.alarms = alarms;
+                candidate.alarms = normalize_alarms(alarms);
             }
             if let Some(rec) = changes.recurrence {
                 candidate.recurrence = rec;
@@ -1493,7 +1498,7 @@ impl CalendarStore for InMemoryStore {
                     ov.url = url;
                 }
                 if let Some(alarms) = changes.alarms {
-                    ov.alarms = alarms;
+                    ov.alarms = normalize_alarms(alarms);
                 }
 
                 let cal_title = self.calendar_title(&ov.calendar_id);
@@ -1583,7 +1588,7 @@ impl CalendarStore for InMemoryStore {
                         updated.url = url;
                     }
                     if let Some(alarms) = changes.alarms {
-                        updated.alarms = alarms;
+                        updated.alarms = normalize_alarms(alarms);
                     }
                     updated.recurrence = Some(tail_rrule_str);
                     updated.rrule = Some(tail_rule);
@@ -1615,7 +1620,10 @@ impl CalendarStore for InMemoryStore {
                     url: changes.url.unwrap_or_else(|| orig.url.clone()),
                     recurrence: Some(tail_rrule_str),
                     rrule: Some(tail_rule),
-                    alarms: changes.alarms.unwrap_or_else(|| orig.alarms.clone()),
+                    alarms: changes
+                        .alarms
+                        .map(normalize_alarms)
+                        .unwrap_or_else(|| orig.alarms.clone()),
                     attendees: orig.attendees.clone(),
                     organizer: orig.organizer.clone(),
                     availability: orig.availability,
@@ -1689,7 +1697,7 @@ impl CalendarStore for InMemoryStore {
                     candidate.url = url.clone();
                 }
                 if let Some(alarms) = &changes.alarms {
-                    candidate.alarms = alarms.clone();
+                    candidate.alarms = normalize_alarms(alarms.clone());
                 }
 
                 match &changes.recurrence {
@@ -1740,7 +1748,7 @@ impl CalendarStore for InMemoryStore {
                                     ov.url = url.clone();
                                 }
                                 if let Some(alarms) = &changes.alarms {
-                                    ov.alarms = alarms.clone();
+                                    ov.alarms = normalize_alarms(alarms.clone());
                                 }
                             }
                         }

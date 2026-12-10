@@ -12,7 +12,7 @@ use crate::store::{
     NewEventTiming, Organizer, StoreError, WriteSpan,
 };
 
-const TEST_CALENDAR_PREFIX: &str = "calctl-test-";
+pub(crate) const TEST_CALENDAR_PREFIX: &str = "calctl-test-";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocketKind {

@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::Mutex;
+#[cfg(target_os = "macos")]
+use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,8 +16,11 @@ use super::{Daemon, raw_request_with_timeout, run_calctl_env};
 
 const SEAM2_TIMEOUT: Duration = Duration::from_secs(30);
 const IN_MEMORY_TZ: &str = "Europe/Rome";
+const TEST_CALENDAR_PREFIX: &str = "calctl-test-";
 
 static CAL_COUNTER: AtomicU64 = AtomicU64::new(1);
+#[cfg(target_os = "macos")]
+static EVENTKIT_SWEEP: Once = Once::new();
 
 fn unique_test_calendar_title() -> String {
     let pid = std::process::id();
@@ -63,7 +68,50 @@ fn delete_test_calendar_best_effort(socket_dir: &Path, id: &str) {
         "op": "test_calendar_delete",
         "params": { "id": id },
     });
-    let _ = raw_request_with_timeout(&write_sock, &req.to_string(), SEAM2_TIMEOUT);
+    match raw_request_with_timeout(&write_sock, &req.to_string(), SEAM2_TIMEOUT) {
+        Ok(resp) if resp["ok"] == true => {}
+        Ok(resp) => {
+            eprintln!("seam-2 cleanup warning: test_calendar_delete({id}) failed: {resp}");
+        }
+        Err(e) => {
+            eprintln!("seam-2 cleanup warning: test_calendar_delete({id}) transport error: {e}");
+        }
+    }
+}
+
+/// Deletes any leftover `calctl-test-*` calendars (for example from a previous run
+/// killed by SIGKILL or a timeout before `Drop` could execute).
+pub fn sweep_leftover_test_calendars(socket_dir: &Path) {
+    let read_sock = socket_dir.join("read.sock");
+    let resp = match raw_request_with_timeout(
+        &read_sock,
+        r#"{"v":1,"id":"seam2-sweep-list","op":"calendars","params":{}}"#,
+        SEAM2_TIMEOUT,
+    ) {
+        Ok(resp) if resp["ok"] == true => resp,
+        Ok(resp) => {
+            eprintln!("seam-2 sweep warning: calendars failed: {resp}");
+            return;
+        }
+        Err(e) => {
+            eprintln!("seam-2 sweep warning: calendars transport error: {e}");
+            return;
+        }
+    };
+    let Some(list) = resp["result"].as_array() else {
+        return;
+    };
+    for cal in list {
+        let Some(title) = cal["title"].as_str() else {
+            continue;
+        };
+        if !title.starts_with(TEST_CALENDAR_PREFIX) {
+            continue;
+        }
+        if let Some(id) = cal["id"].as_str() {
+            delete_test_calendar_best_effort(socket_dir, id);
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -116,6 +164,7 @@ impl Harness {
     pub fn eventkit() -> Self {
         let socket_dir = installed_socket_dir();
         Self::preflight(&socket_dir);
+        EVENTKIT_SWEEP.call_once(|| sweep_leftover_test_calendars(&socket_dir));
         let tz = TimeZone::system();
         let (calendar_id, calendar_title) = create_test_calendar(&socket_dir);
         Self {

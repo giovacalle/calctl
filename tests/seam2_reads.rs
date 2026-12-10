@@ -9,6 +9,12 @@
 //!
 //! Every EventKit test creates its own temporary `calctl-test-*` calendar and deletes it on drop,
 //! including when an assertion panics.
+//!
+//! Seam-1 tests intentionally kept seam-1 only (not ported to seam 2):
+//! - `invalid_dates`, `free_invalid_input`, `bad_span`, `unsupported_rrule`,
+//!   `write_ops_rejected_on_read_socket`: rejected by CLI/core validation before the store.
+//! - `free_availability`: EventKit has no setter for `availability = free` (verified manually).
+//! - `writes_disabled`: toggling `writes` would mutate the user's real daemon config on the Mac.
 
 mod common;
 
@@ -18,8 +24,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use jiff::{Span, Timestamp};
 use serde_json::{Value, json};
 
-use common::seam2::Harness;
-use common::{Daemon, parse_stderr_error, run_calctl_env};
+use common::seam2::{Harness, sweep_leftover_test_calendars};
+use common::{Daemon, parse_stderr_error, raw_request, run_calctl_env};
 
 macro_rules! seam2_test {
     ($name:ident) => {
@@ -342,6 +348,35 @@ fn get_unknown_id_exits_12(h: &Harness) {
         assert!(out.stdout.is_empty());
         let err = parse_stderr_error(&out);
         assert_eq!(err["error"]["code"], "not_found");
+    }
+}
+
+fn get_malformed_occurrence_id_exits_14(h: &Harness) {
+    let standup_created = add_standup(h, h.calendar_id());
+    let series_id = standup_created["series_id"]
+        .as_str()
+        .expect("standup series_id");
+
+    let bad_non_ts = format!("{series_id}@not-a-timestamp");
+    let bad_date_only = format!("{series_id}@2030-01-14");
+    let bad_empty_suffix = format!("{series_id}@");
+
+    for bad_id in [
+        bad_non_ts.as_str(),
+        bad_date_only.as_str(),
+        bad_empty_suffix.as_str(),
+        "@2030-01-14T08:00:00Z",
+    ] {
+        let out = h.run(&["get", bad_id]);
+        assert_eq!(
+            out.status.code(),
+            Some(14),
+            "expected exit 14 for {bad_id}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        let err = parse_stderr_error(&out);
+        assert_eq!(err["error"]["code"], "invalid_input");
     }
 }
 
@@ -1145,6 +1180,7 @@ seam2_test!(event_json_has_all_spec_fields);
 seam2_test!(weekly_recurring_event_expands_with_occurrence_ids);
 seam2_test!(get_accepts_plain_and_occurrence_ids);
 seam2_test!(get_unknown_id_exits_12);
+seam2_test!(get_malformed_occurrence_id_exits_14);
 seam2_test!(offsetless_and_explicit_offset_times);
 seam2_test!(default_range_is_today_through_7_days);
 seam2_test!(relative_shortcuts_resolve);
@@ -1232,5 +1268,41 @@ fn harness_deletes_calendar_on_panic_eventkit() {
     assert!(
         !titles.contains(&extra_title.as_str()),
         "extra test calendar {extra_title} leaked after panic: {titles:?}"
+    );
+}
+
+#[test]
+fn harness_sweep_deletes_only_test_calendars() {
+    let daemon = Daemon::start_with_env(&[("TZ", "Europe/Rome")]);
+    let write_sock = daemon.socket_dir().join("write.sock");
+    let created = raw_request(
+        &write_sock,
+        r#"{"v":1,"id":"s1","op":"test_calendar_create","params":{"title":"calctl-test-stale-leftover"}}"#,
+    )
+    .expect("create stale calendar");
+    assert_eq!(created["ok"], true);
+
+    sweep_leftover_test_calendars(daemon.socket_dir());
+
+    let out = run_calctl_env(
+        &["calendars"],
+        daemon.socket_dir(),
+        &[("TZ", "Europe/Rome")],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let cals: Value = serde_json::from_slice(&out.stdout).expect("calendars JSON");
+    let titles: Vec<&str> = cals
+        .as_array()
+        .expect("calendars array")
+        .iter()
+        .filter_map(|c| c["title"].as_str())
+        .collect();
+    assert!(
+        !titles.iter().any(|t| t.starts_with("calctl-test-")),
+        "expected leftover test calendar to be swept: {titles:?}"
+    );
+    assert!(
+        titles.contains(&"Home") && titles.contains(&"Work"),
+        "non-test calendars must remain intact: {titles:?}"
     );
 }

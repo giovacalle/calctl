@@ -510,7 +510,7 @@ fn update_changes_only_passed_fields() {
     assert!(cleared["location"].is_null());
     assert!(cleared["notes"].is_null());
     assert!(cleared["url"].is_null());
-    assert_eq!(cleared["alarms"], json!([15, 5]));
+    assert_eq!(cleared["alarms"], json!([5, 15]));
 }
 
 #[test]
