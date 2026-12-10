@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
@@ -14,17 +14,11 @@ fn next_request_id() -> String {
     format!("{}-{seq}", std::process::id())
 }
 
-fn socket_dir() -> Result<PathBuf, ErrorBody> {
-    if let Some(dir) = std::env::var_os("CALCTL_SOCKET")
-        && !dir.is_empty()
-    {
-        return Ok(PathBuf::from(dir));
-    }
-
+pub fn default_app_dir() -> Result<PathBuf, ErrorBody> {
     let home = std::env::var_os("HOME").ok_or_else(|| {
         ErrorBody::new(
             "daemon_unavailable",
-            "cannot resolve default socket directory: HOME is not set",
+            "cannot resolve default application directory: HOME is not set",
         )
     })?;
 
@@ -38,9 +32,23 @@ fn socket_dir() -> Result<PathBuf, ErrorBody> {
     }
 }
 
+fn socket_dir() -> Result<PathBuf, ErrorBody> {
+    if let Some(dir) = std::env::var_os("CALCTL_SOCKET")
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir));
+    }
+
+    default_app_dir()
+}
+
 pub fn send_read(op: &str, params: Value) -> Result<Value, ErrorBody> {
     let sock_path = socket_dir()?.join("read.sock");
-    let mut stream = UnixStream::connect(&sock_path).map_err(|e| {
+    send_read_at(&sock_path, op, params)
+}
+
+pub fn send_read_at(sock_path: &Path, op: &str, params: Value) -> Result<Value, ErrorBody> {
+    let mut stream = UnixStream::connect(sock_path).map_err(|e| {
         ErrorBody::new(
             "daemon_unavailable",
             format!("cannot connect to daemon at {}: {e}", sock_path.display()),
