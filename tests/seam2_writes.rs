@@ -634,6 +634,56 @@ fn update_span_future_on_open_ended_weekly_keeps_byday(h: &Harness) {
     );
 }
 
+fn switching_all_day_keeps_until_rendering_in_step(h: &Harness) {
+    let daily = h.run_json(&[
+        "add",
+        "--calendar",
+        h.calendar_id(),
+        "--title",
+        "Daily until",
+        "--all-day",
+        "--start",
+        "2030-04-01",
+        "--repeat",
+        "FREQ=DAILY;UNTIL=20300405",
+    ]);
+    assert_eq!(daily["recurrence"], "FREQ=DAILY;UNTIL=20300405");
+    let series_id = daily["series_id"].as_str().expect("series_id");
+
+    // All-day to timed: the date-only UNTIL becomes the end of that day, in UTC.
+    let timed = h.run_json(&[
+        "update",
+        series_id,
+        "--span",
+        "all",
+        "--all-day",
+        "false",
+        "--start",
+        "2030-04-01T09:00",
+        "--duration",
+        "30m",
+    ]);
+    assert_eq!(
+        timed["recurrence"],
+        format!(
+            "FREQ=DAILY;UNTIL={}",
+            utc_rrule_stamp(h.local_ts(2030, 4, 5, 23, 59, 59))
+        )
+    );
+
+    // Timed back to all-day: UNTIL is a date again.
+    let all_day = h.run_json(&[
+        "update",
+        series_id,
+        "--span",
+        "all",
+        "--all-day",
+        "--start",
+        "2030-04-01",
+    ]);
+    assert_eq!(all_day["recurrence"], "FREQ=DAILY;UNTIL=20300405");
+}
+
 fn update_span_all_changes_series(h: &Harness) {
     let standup = add_standup(h, h.calendar_id());
     let series_id = standup["series_id"].as_str().expect("series_id");
@@ -1242,6 +1292,7 @@ seam2_test!(update_span_this_changes_one_occurrence);
 seam2_test!(update_span_future_changes_tail);
 seam2_test!(update_span_future_on_open_ended_weekly_keeps_byday);
 seam2_test!(update_span_all_changes_series);
+seam2_test!(switching_all_day_keeps_until_rendering_in_step);
 seam2_test!(delete_span_this_future_all);
 seam2_test!(ambiguous_bare_series_id_exits_14);
 seam2_test!(unknown_id_write_exits_12);

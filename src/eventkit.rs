@@ -467,6 +467,9 @@ fn ek_rule_to_rrule_string(
 /// EventKit component fits losslessly in the v1 subset: `ek_rule_to_rrule_string`
 /// renders every component, and `RRule::parse` rejects the ones v1 does not
 /// support (`WKST`, ordinal `BYDAY`, `BYYEARDAY`, `BYWEEKNO`, `BYMONTH`, `BYSETPOS`).
+/// Values EventKit should never hold are dropped while rendering rather than
+/// rejected: zero or out-of-range list entries, and a `firstDayOfTheWeek` outside
+/// `0..=7`, which counts as the default week start.
 fn ek_rule_to_v1_rrule(
     rule: &EKRecurrenceRule,
     all_day: bool,

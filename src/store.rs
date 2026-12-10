@@ -189,19 +189,42 @@ enum EventSchedule {
 }
 
 /// Parses a raw RRULE for an event with `schedule` and returns it with its canonical
-/// text. On a timed event a date-only `UNTIL` becomes the last second of that day in
-/// the event's time zone, rendered as a UTC date-time: RFC 5545 requires `UNTIL` to
-/// match `DTSTART`'s value type, and EventKit stores and renders it the same way.
-fn canonical_rrule(raw: &str, schedule: &EventSchedule) -> Result<(RRule, String), StoreError> {
-    let mut rule = RRule::parse(raw).map_err(StoreError::InvalidInput)?;
-    if let (Some(Until::Date(day)), EventSchedule::Timed { tz, .. }) = (rule.until, schedule) {
-        let end_of_day = tz.to_timestamp(day.at(23, 59, 59, 0)).map_err(|e| {
-            StoreError::InvalidInput(format!("cannot resolve UNTIL date {day}: {e}"))
-        })?;
-        rule = rule.with_until(Until::Timestamp(end_of_day));
-    }
+/// text, with `UNTIL` fitted to the schedule by [`fit_until`].
+fn canonical_rrule(
+    raw: &str,
+    schedule: &EventSchedule,
+    display_tz: &TimeZone,
+) -> Result<(RRule, String), StoreError> {
+    let rule = RRule::parse(raw).map_err(StoreError::InvalidInput)?;
+    let rule = fit_until(rule, schedule, display_tz)?;
     let text = rule.to_rrule_string();
     Ok((rule, text))
+}
+
+/// Gives `UNTIL` the value type of the event's start, as RFC 5545 requires and as
+/// EventKit stores and renders it. On a timed event a date-only `UNTIL` becomes the
+/// last second of that day in `display_tz` (a UTC date-time); on an all-day event a
+/// date-time `UNTIL` becomes its date in `display_tz`.
+fn fit_until(
+    rule: RRule,
+    schedule: &EventSchedule,
+    display_tz: &TimeZone,
+) -> Result<RRule, StoreError> {
+    let fitted = match (rule.until, schedule) {
+        (Some(Until::Date(day)), EventSchedule::Timed { .. }) => {
+            let end_of_day = display_tz
+                .to_timestamp(day.at(23, 59, 59, 0))
+                .map_err(|e| {
+                    StoreError::InvalidInput(format!("cannot resolve UNTIL date {day}: {e}"))
+                })?;
+            Until::Timestamp(end_of_day)
+        }
+        (Some(Until::Timestamp(ts)), EventSchedule::AllDay { .. }) => {
+            Until::Date(display_tz.to_datetime(ts).date())
+        }
+        _ => return Ok(rule),
+    };
+    Ok(rule.with_until(fitted))
 }
 
 impl EventSchedule {
@@ -1355,7 +1378,7 @@ impl CalendarStore for InMemoryStore {
 
         let (rrule, recurrence) = match &event.recurrence {
             Some(raw) => {
-                let (rule, text) = canonical_rrule(raw, &schedule)?;
+                let (rule, text) = canonical_rrule(raw, &schedule, display_tz)?;
                 (Some(rule), Some(text))
             }
             None => (None, None),
@@ -1432,7 +1455,7 @@ impl CalendarStore for InMemoryStore {
             let new_schedule =
                 apply_schedule_changes(&state.events[idx].schedule, &changes, display_tz)?;
             let new_recurrence = match &changes.recurrence {
-                Some(Some(raw)) => Some(canonical_rrule(raw, &new_schedule)?),
+                Some(Some(raw)) => Some(canonical_rrule(raw, &new_schedule, display_tz)?),
                 Some(None) | None => None,
             };
 
@@ -1566,7 +1589,7 @@ impl CalendarStore for InMemoryStore {
                     .clone();
 
                 let (tail_rule, tail_rrule_str) = match &changes.recurrence {
-                    Some(Some(raw)) => canonical_rrule(raw, &new_schedule)?,
+                    Some(Some(raw)) => canonical_rrule(raw, &new_schedule, display_tz)?,
                     None => {
                         let mut rule = if let Some(total) = orig_rule.count {
                             let rem = total.saturating_sub(before_count);
@@ -1580,6 +1603,7 @@ impl CalendarStore for InMemoryStore {
                             orig_rule.clone()
                         };
                         shift_single_byday(&mut rule, wd_shift);
+                        let rule = fit_until(rule, &new_schedule, display_tz)?;
                         let s = rule.to_rrule_string();
                         (rule, s)
                     }
@@ -1731,18 +1755,21 @@ impl CalendarStore for InMemoryStore {
                         candidate.overrides.clear();
                     }
                     Some(Some(raw)) => {
-                        let (parsed, text) = canonical_rrule(raw, &candidate.schedule)?;
+                        let (parsed, text) = canonical_rrule(raw, &candidate.schedule, display_tz)?;
                         candidate.recurrence = Some(text);
                         candidate.rrule = Some(parsed);
                         candidate.deleted_occurrences.clear();
                         candidate.overrides.clear();
                     }
                     None => {
-                        if let Some(rule) = candidate.rrule.as_mut()
-                            && wd_shift.is_some()
-                        {
-                            shift_single_byday(rule, wd_shift);
-                            candidate.recurrence = Some(rule.to_rrule_string());
+                        if let Some(rule) = candidate.rrule.clone() {
+                            let mut kept =
+                                fit_until(rule.clone(), &candidate.schedule, display_tz)?;
+                            shift_single_byday(&mut kept, wd_shift);
+                            if kept != rule {
+                                candidate.recurrence = Some(kept.to_rrule_string());
+                                candidate.rrule = Some(kept);
+                            }
                         }
                         if schedule_changed {
                             candidate.deleted_occurrences.clear();
