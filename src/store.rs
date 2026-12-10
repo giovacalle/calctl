@@ -85,6 +85,8 @@ pub enum WriteSpan {
 pub enum StoreError {
     NotFound(String),
     InvalidInput(String),
+    #[cfg(any(target_os = "macos", test))]
+    PermissionDenied(String),
     Calendar(String),
 }
 
@@ -164,6 +166,12 @@ pub trait CalendarStore: Send + Sync {
         span: WriteSpan,
         display_tz: &TimeZone,
     ) -> Result<(), StoreError>;
+
+    /// Creates a temporary test calendar (used by seam-2 integration tests).
+    fn create_calendar(&self, title: &str) -> Result<Calendar, StoreError>;
+
+    /// Deletes a temporary test calendar by id (used by seam-2 integration tests).
+    fn delete_calendar(&self, id: &str) -> Result<(), StoreError>;
 }
 
 #[derive(Debug, Clone)]
@@ -742,13 +750,24 @@ fn shift_single_byday(rule: &mut RRule, shift: Option<(Weekday, Weekday)>) {
     }
 }
 
+fn normalize_alarms(mut alarms: Vec<i64>) -> Vec<i64> {
+    alarms.sort_unstable();
+    alarms
+}
+
 struct StoreState {
     events: Vec<StoredEvent>,
     next_id: u64,
 }
 
-pub struct InMemoryStore {
+struct CalendarState {
     calendars: Vec<Calendar>,
+    next_id: u64,
+}
+
+pub struct InMemoryStore {
+    // Lock order: always acquire `state` before `calendars` when both are needed.
+    calendars: Mutex<CalendarState>,
     state: Mutex<StoreState>,
 }
 
@@ -1076,26 +1095,46 @@ impl InMemoryStore {
         ];
 
         Self {
-            calendars,
+            calendars: Mutex::new(CalendarState {
+                calendars,
+                next_id: 1,
+            }),
             state: Mutex::new(StoreState { events, next_id: 1 }),
         }
     }
 
+    fn lock_calendars(&self) -> Result<MutexGuard<'_, CalendarState>, StoreError> {
+        self.calendars
+            .lock()
+            .map_err(|_| StoreError::Calendar("in-memory store mutex poisoned".to_string()))
+    }
+
     fn calendar_title(&self, calendar_id: &str) -> String {
         self.calendars
-            .iter()
-            .find(|c| c.id == calendar_id)
-            .map(|c| c.title.clone())
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .calendars
+                    .iter()
+                    .find(|c| c.id == calendar_id)
+                    .map(|c| c.title.clone())
+            })
             .unwrap_or_default()
     }
 
-    fn calendar_by_id(&self, calendar_id: &str) -> Option<&Calendar> {
-        self.calendars.iter().find(|c| c.id == calendar_id)
+    fn calendar_by_id(&self, calendar_id: &str) -> Result<Option<Calendar>, StoreError> {
+        let guard = self.lock_calendars()?;
+        Ok(guard
+            .calendars
+            .iter()
+            .find(|c| c.id == calendar_id)
+            .cloned())
     }
 
-    fn ensure_writable_calendar(&self, calendar_id: &str) -> Result<&Calendar, StoreError> {
+    fn ensure_writable_calendar(&self, calendar_id: &str) -> Result<Calendar, StoreError> {
         let cal = self
-            .calendar_by_id(calendar_id)
+            .calendar_by_id(calendar_id)?
             .ok_or_else(|| StoreError::NotFound(format!("calendar not found: {calendar_id}")))?;
         if !cal.writable {
             return Err(StoreError::InvalidInput(format!(
@@ -1115,7 +1154,11 @@ impl InMemoryStore {
 
 impl CalendarStore for InMemoryStore {
     fn calendars(&self) -> Result<Vec<Calendar>, ErrorBody> {
-        Ok(self.calendars.clone())
+        let guard = self
+            .calendars
+            .lock()
+            .map_err(|_| ErrorBody::new("calendar_error", "in-memory store mutex poisoned"))?;
+        Ok(guard.calendars.clone())
     }
 
     fn calendar_access(&self) -> &'static str {
@@ -1312,7 +1355,7 @@ impl CalendarStore for InMemoryStore {
             url: event.url,
             recurrence: event.recurrence,
             rrule,
-            alarms: event.alarms,
+            alarms: normalize_alarms(event.alarms),
             attendees: vec![],
             organizer: None,
             availability: Availability::Busy,
@@ -1392,7 +1435,7 @@ impl CalendarStore for InMemoryStore {
                 candidate.url = url;
             }
             if let Some(alarms) = changes.alarms {
-                candidate.alarms = alarms;
+                candidate.alarms = normalize_alarms(alarms);
             }
             if let Some(rec) = changes.recurrence {
                 candidate.recurrence = rec;
@@ -1455,7 +1498,7 @@ impl CalendarStore for InMemoryStore {
                     ov.url = url;
                 }
                 if let Some(alarms) = changes.alarms {
-                    ov.alarms = alarms;
+                    ov.alarms = normalize_alarms(alarms);
                 }
 
                 let cal_title = self.calendar_title(&ov.calendar_id);
@@ -1545,7 +1588,7 @@ impl CalendarStore for InMemoryStore {
                         updated.url = url;
                     }
                     if let Some(alarms) = changes.alarms {
-                        updated.alarms = alarms;
+                        updated.alarms = normalize_alarms(alarms);
                     }
                     updated.recurrence = Some(tail_rrule_str);
                     updated.rrule = Some(tail_rule);
@@ -1577,7 +1620,10 @@ impl CalendarStore for InMemoryStore {
                     url: changes.url.unwrap_or_else(|| orig.url.clone()),
                     recurrence: Some(tail_rrule_str),
                     rrule: Some(tail_rule),
-                    alarms: changes.alarms.unwrap_or_else(|| orig.alarms.clone()),
+                    alarms: changes
+                        .alarms
+                        .map(normalize_alarms)
+                        .unwrap_or_else(|| orig.alarms.clone()),
                     attendees: orig.attendees.clone(),
                     organizer: orig.organizer.clone(),
                     availability: orig.availability,
@@ -1651,7 +1697,7 @@ impl CalendarStore for InMemoryStore {
                     candidate.url = url.clone();
                 }
                 if let Some(alarms) = &changes.alarms {
-                    candidate.alarms = alarms.clone();
+                    candidate.alarms = normalize_alarms(alarms.clone());
                 }
 
                 match &changes.recurrence {
@@ -1702,7 +1748,7 @@ impl CalendarStore for InMemoryStore {
                                     ov.url = url.clone();
                                 }
                                 if let Some(alarms) = &changes.alarms {
-                                    ov.alarms = alarms.clone();
+                                    ov.alarms = normalize_alarms(alarms.clone());
                                 }
                             }
                         }
@@ -1806,5 +1852,37 @@ impl CalendarStore for InMemoryStore {
                 Ok(())
             }
         }
+    }
+
+    fn create_calendar(&self, title: &str) -> Result<Calendar, StoreError> {
+        let mut guard = self.lock_calendars()?;
+        let id = format!("mem-cal-{}", guard.next_id);
+        guard.next_id += 1;
+        let cal = Calendar {
+            id,
+            title: title.to_string(),
+            source: "Local".to_string(),
+            source_type: "local".to_string(),
+            color: "#007AFF".to_string(),
+            writable: true,
+            default: false,
+        };
+        guard.calendars.push(cal.clone());
+        Ok(cal)
+    }
+
+    fn delete_calendar(&self, id: &str) -> Result<(), StoreError> {
+        // Lock `state` before `calendars` to match the global lock order.
+        let mut state = self.lock_state()?;
+        let mut guard = self.lock_calendars()?;
+        let Some(pos) = guard.calendars.iter().position(|c| c.id == id) else {
+            return Err(StoreError::NotFound(format!("calendar not found: {id}")));
+        };
+        guard.calendars.remove(pos);
+        state.events.retain(|ev| ev.calendar_id != id);
+        for ev in &mut state.events {
+            ev.overrides.retain(|_, ov| ov.calendar_id != id);
+        }
+        Ok(())
     }
 }

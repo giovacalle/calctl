@@ -1,0 +1,1144 @@
+//! Seam-2 write integration tests (`add`, `update`, `delete`, spans, RRULEs, and read-only checks).
+//!
+//! Each scenario runs against the in-memory daemon by default (`cargo test --locked --test seam2_writes`)
+//! and against the installed, Calendar-granted macOS EventKit daemon when invoked with:
+//!
+//! ```text
+//! cargo test --locked --test seam2_writes -- --ignored --test-threads=1
+//! ```
+//!
+//! Every EventKit test creates its own temporary `calctl-test-*` calendar and deletes it on drop,
+//! including when an assertion panics.
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use jiff::tz::TimeZone;
+use serde_json::{Value, json};
+
+use common::parse_stderr_error;
+use common::seam2::Harness;
+
+macro_rules! seam2_test {
+    ($name:ident) => {
+        mod $name {
+            use super::*;
+
+            #[test]
+            fn in_memory() {
+                let h = Harness::in_memory();
+                super::$name(&h);
+            }
+
+            #[cfg(target_os = "macos")]
+            #[test]
+            #[ignore = "needs the installed, Calendar-granted daemon"]
+            fn eventkit() {
+                let h = Harness::eventkit();
+                super::$name(&h);
+            }
+        }
+    };
+}
+
+fn expected_event_keys() -> BTreeSet<&'static str> {
+    [
+        "id",
+        "series_id",
+        "calendar_id",
+        "calendar_title",
+        "title",
+        "start",
+        "end",
+        "all_day",
+        "timezone",
+        "location",
+        "notes",
+        "url",
+        "recurrence",
+        "alarms",
+        "attendees",
+        "organizer",
+        "availability",
+    ]
+    .into_iter()
+    .collect()
+}
+
+fn add_standup(h: &Harness, cal_id: &str) -> Value {
+    h.run_json(&[
+        "add",
+        "--calendar",
+        cal_id,
+        "--title",
+        "Team standup",
+        "--start",
+        "2030-01-07T09:00",
+        "--duration",
+        "15m",
+        "--location",
+        "Room 4",
+        "--alarm",
+        "10",
+        "--repeat",
+        "FREQ=WEEKLY;BYDAY=MO;COUNT=10",
+    ])
+}
+
+fn add_dentist(h: &Harness, cal_id: &str) -> Value {
+    h.run_json(&[
+        "add",
+        "--calendar",
+        cal_id,
+        "--title",
+        "Dentist appointment",
+        "--start",
+        "2030-01-08T14:00",
+        "--duration",
+        "1h",
+        "--location",
+        "Via Roma 1",
+        "--notes",
+        "Bring X-rays",
+        "--url",
+        "https://dentist.example.com",
+    ])
+}
+
+fn add_offsite(h: &Harness, cal_id: &str) -> Value {
+    h.run_json(&[
+        "add",
+        "--calendar",
+        cal_id,
+        "--title",
+        "Team offsite",
+        "--start",
+        "2030-01-10",
+        "--all-day",
+    ])
+}
+
+fn add_returns_created_event(h: &Harness) {
+    let created = h.run_json(&[
+        "add",
+        "--calendar",
+        h.calendar_title(),
+        "--title",
+        "Lunch",
+        "--start",
+        "2030-02-01T12:00",
+        "--duration",
+        "1h",
+        "--location",
+        "X",
+        "--notes",
+        "Y",
+        "--url",
+        "https://example.com",
+        "--alarm",
+        "10",
+        "--alarm",
+        "30",
+    ]);
+
+    let obj = created.as_object().expect("created event must be object");
+    let keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+    assert_eq!(keys, expected_event_keys(), "unexpected keys: {created}");
+
+    let id = obj["id"].as_str().expect("id string");
+    assert!(!id.is_empty());
+    assert_eq!(obj["series_id"], id);
+    assert_eq!(obj["calendar_id"], h.calendar_id());
+    assert_eq!(obj["calendar_title"], h.calendar_title());
+    assert_eq!(obj["title"], "Lunch");
+    assert_eq!(obj["start"], h.fmt_local(2030, 2, 1, 12, 0, 0));
+    assert_eq!(obj["end"], h.fmt_local(2030, 2, 1, 13, 0, 0));
+    assert_eq!(obj["all_day"], false);
+    assert_eq!(obj["timezone"], h.tz().iana_name().unwrap_or(""));
+    assert_eq!(obj["location"], "X");
+    assert_eq!(obj["notes"], "Y");
+    assert_eq!(obj["url"], "https://example.com");
+    assert!(obj["recurrence"].is_null());
+    assert_eq!(obj["alarms"], json!([10, 30]));
+    assert_eq!(obj["attendees"], json!([]));
+    assert!(obj["organizer"].is_null());
+    assert_eq!(obj["availability"], "busy");
+
+    let fetched = h.run_json(&["get", id]);
+    assert_eq!(fetched, created);
+
+    // Timed add with explicit --end also succeeds on a second calendar.
+    let (other_id, _) = h.extra_calendar();
+    let with_end = h.run_json(&[
+        "add",
+        "--calendar",
+        &other_id,
+        "--title",
+        "Design review",
+        "--start",
+        "2030-02-02T10:00",
+        "--end",
+        "2030-02-02T11:30",
+    ]);
+    assert_eq!(with_end["calendar_id"], other_id);
+    assert_eq!(with_end["start"], h.fmt_local(2030, 2, 2, 10, 0, 0));
+    assert_eq!(with_end["end"], h.fmt_local(2030, 2, 2, 11, 30, 0));
+
+    // Passing both --end and --duration exits 2 via clap conflict.
+    let conflict = h.run(&[
+        "add",
+        "--calendar",
+        h.calendar_id(),
+        "--title",
+        "Bad",
+        "--start",
+        "2030-02-02T10:00",
+        "--end",
+        "2030-02-02T11:00",
+        "--duration",
+        "1h",
+    ]);
+    assert_eq!(conflict.status.code(), Some(2));
+    assert_eq!(parse_stderr_error(&conflict)["error"]["code"], "usage");
+
+    // Timed event with neither --end nor --duration exits 14.
+    let missing_end = h.run(&[
+        "add",
+        "--calendar",
+        h.calendar_id(),
+        "--title",
+        "Bad",
+        "--start",
+        "2030-02-02T10:00",
+    ]);
+    assert_eq!(missing_end.status.code(), Some(14));
+    assert_eq!(
+        parse_stderr_error(&missing_end)["error"]["code"],
+        "invalid_input"
+    );
+}
+
+fn add_all_day_event(h: &Harness) {
+    let single = h.run_json(&[
+        "add",
+        "--calendar",
+        h.calendar_id(),
+        "--title",
+        "Birthday",
+        "--start",
+        "2030-02-05",
+        "--all-day",
+    ]);
+    assert_eq!(single["all_day"], true);
+    assert!(single["timezone"].is_null());
+    assert_eq!(single["start"], h.fmt_local(2030, 2, 5, 0, 0, 0));
+    assert_eq!(single["end"], h.fmt_local(2030, 2, 6, 0, 0, 0));
+
+    let (other_id, _) = h.extra_calendar();
+    let multi = h.run_json(&[
+        "add",
+        "--calendar",
+        &other_id,
+        "--title",
+        "Conference",
+        "--start",
+        "2030-02-10",
+        "--end",
+        "2030-02-12",
+        "--all-day",
+    ]);
+    assert_eq!(multi["all_day"], true);
+    assert!(multi["timezone"].is_null());
+    assert_eq!(multi["start"], h.fmt_local(2030, 2, 10, 0, 0, 0));
+    assert_eq!(multi["end"], h.fmt_local(2030, 2, 13, 0, 0, 0));
+
+    // Date-time passed to --all-day or --end before --start exits 14.
+    for args in [
+        vec![
+            "add",
+            "--calendar",
+            h.calendar_id(),
+            "--title",
+            "Bad",
+            "--start",
+            "2030-02-05T10:00",
+            "--all-day",
+        ],
+        vec![
+            "add",
+            "--calendar",
+            h.calendar_id(),
+            "--title",
+            "Bad",
+            "--start",
+            "2030-02-12",
+            "--end",
+            "2030-02-10",
+            "--all-day",
+        ],
+    ] {
+        let out = h.run(&args);
+        assert_eq!(out.status.code(), Some(14));
+        assert_eq!(parse_stderr_error(&out)["error"]["code"], "invalid_input");
+    }
+}
+
+fn write_to_read_only_calendar_exits_14(h: &Harness) {
+    let Some((ro_id, ro_title)) = h.read_only_calendar() else {
+        return;
+    };
+
+    let out = h.run(&[
+        "add",
+        "--calendar",
+        &ro_id,
+        "--title",
+        "Custom holiday",
+        "--start",
+        "2030-02-01",
+        "--all-day",
+    ]);
+    // Safety cleanup if a write to a read-only calendar ever succeeded unexpectedly.
+    if out.status.code() == Some(0) {
+        if let Ok(created) = serde_json::from_slice::<Value>(&out.stdout)
+            && let Some(id) = created["id"].as_str()
+        {
+            let _ = h.run(&["delete", id, "--span", "all"]);
+        }
+        panic!("add to read-only calendar `{ro_title}` unexpectedly succeeded");
+    }
+
+    assert_eq!(
+        out.status.code(),
+        Some(14),
+        "expected exit 14 adding to read-only calendar `{ro_title}`, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+    let err = parse_stderr_error(&out);
+    assert_eq!(err["error"]["code"], "invalid_input");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains(&format!("calendar `{ro_title}` is read-only"))),
+        "unexpected error message: {err}"
+    );
+
+    let dentist = add_dentist(h, h.calendar_id());
+    let dentist_id = dentist["id"].as_str().expect("dentist id");
+
+    let move_ro = h.run(&["update", dentist_id, "--calendar", &ro_id]);
+    assert_eq!(
+        move_ro.status.code(),
+        Some(14),
+        "expected exit 14 moving event to read-only calendar `{ro_title}`, stderr: {}",
+        String::from_utf8_lossy(&move_ro.stderr)
+    );
+    assert!(move_ro.stdout.is_empty());
+    let move_err = parse_stderr_error(&move_ro);
+    assert_eq!(move_err["error"]["code"], "invalid_input");
+    assert!(
+        move_err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains(&format!("calendar `{ro_title}` is read-only"))),
+        "unexpected move error message: {move_err}"
+    );
+}
+
+fn delete_returns_id_and_span(h: &Harness) {
+    let dentist = add_dentist(h, h.calendar_id());
+    let dentist_id = dentist["id"].as_str().expect("dentist id");
+
+    let res = h.run_json(&["delete", dentist_id]);
+    assert_eq!(
+        res,
+        json!({
+            "deleted": dentist_id,
+            "span": "this"
+        })
+    );
+
+    let after = h.run(&["get", dentist_id]);
+    assert_eq!(after.status.code(), Some(12));
+    assert_eq!(parse_stderr_error(&after)["error"]["code"], "not_found");
+
+    // Non-recurring delete with explicit --span all accepts and echoes the span.
+    let offsite = add_offsite(h, h.calendar_id());
+    let offsite_id = offsite["id"].as_str().expect("offsite id");
+    let res_all = h.run_json(&["delete", offsite_id, "--span", "all"]);
+    assert_eq!(
+        res_all,
+        json!({
+            "deleted": offsite_id,
+            "span": "all"
+        })
+    );
+
+    let after_offsite = h.run(&["get", offsite_id]);
+    assert_eq!(after_offsite.status.code(), Some(12));
+    assert_eq!(
+        parse_stderr_error(&after_offsite)["error"]["code"],
+        "not_found"
+    );
+}
+
+fn update_changes_only_passed_fields(h: &Harness) {
+    let dentist = add_dentist(h, h.calendar_id());
+    let dentist_id = dentist["id"].as_str().expect("dentist id");
+
+    let updated = h.run_json(&["update", dentist_id, "--title", "Dentist checkup"]);
+    assert_eq!(updated["id"], dentist_id);
+    assert_eq!(updated["title"], "Dentist checkup");
+    assert_eq!(updated["start"], h.fmt_local(2030, 1, 8, 14, 0, 0));
+    assert_eq!(updated["end"], h.fmt_local(2030, 1, 8, 15, 0, 0));
+    assert_eq!(updated["location"], "Via Roma 1");
+    assert_eq!(updated["notes"], "Bring X-rays");
+    assert_eq!(updated["url"], "https://dentist.example.com");
+
+    // Empty string clears location/notes/url; --alarm replaces the alarm list.
+    let cleared = h.run_json(&[
+        "update",
+        dentist_id,
+        "--location",
+        "",
+        "--notes",
+        "",
+        "--url",
+        "",
+        "--alarm",
+        "15",
+        "--alarm",
+        "5",
+    ]);
+    assert_eq!(cleared["title"], "Dentist checkup");
+    assert!(cleared["location"].is_null());
+    assert!(cleared["notes"].is_null());
+    assert!(cleared["url"].is_null());
+    assert_eq!(cleared["alarms"], json!([5, 15]));
+
+    let fetched = h.run_json(&["get", dentist_id]);
+    assert_eq!(fetched, cleared);
+}
+
+fn update_span_this_changes_one_occurrence(h: &Harness) {
+    let standup = add_standup(h, h.calendar_id());
+    let series_id = standup["series_id"].as_str().expect("series_id");
+
+    let first_id = format!("{series_id}@{}", h.local_ts(2030, 1, 7, 9, 0, 0));
+    let target_id = format!("{series_id}@{}", h.local_ts(2030, 1, 14, 9, 0, 0));
+    let third_id = format!("{series_id}@{}", h.local_ts(2030, 1, 21, 9, 0, 0));
+
+    let updated = h.run_json(&[
+        "update",
+        &target_id,
+        "--title",
+        "Special standup",
+        "--start",
+        "2030-01-14T11:00",
+        "--duration",
+        "30m",
+        "--location",
+        "Room 9",
+    ]);
+
+    // Occurrence id keeps the original occurrence start suffix even after moving start.
+    assert_eq!(updated["id"], target_id);
+    assert_eq!(updated["series_id"], series_id);
+    assert_eq!(updated["title"], "Special standup");
+    assert_eq!(updated["start"], h.fmt_local(2030, 1, 14, 11, 0, 0));
+    assert_eq!(updated["end"], h.fmt_local(2030, 1, 14, 11, 30, 0));
+    assert_eq!(updated["location"], "Room 9");
+
+    // `get <old id>` still works and returns the moved start and updated fields.
+    let fetched = h.run_json(&["get", &target_id]);
+    assert_eq!(fetched, updated);
+
+    // Neighboring occurrences remain untouched.
+    let first = h.run_json(&["get", &first_id]);
+    assert_eq!(first["title"], "Team standup");
+    assert_eq!(first["start"], h.fmt_local(2030, 1, 7, 9, 0, 0));
+    assert_eq!(first["location"], "Room 4");
+
+    let third = h.run_json(&["get", &third_id]);
+    assert_eq!(third["title"], "Team standup");
+    assert_eq!(third["start"], h.fmt_local(2030, 1, 21, 9, 0, 0));
+    assert_eq!(third["location"], "Room 4");
+
+    // Listing across the range includes the moved occurrence at its new time.
+    let list = h.run_json(&[
+        "events",
+        "--from",
+        "2030-01-06",
+        "--to",
+        "2030-01-22",
+        "--calendar",
+        h.calendar_id(),
+    ]);
+    let standups: Vec<&Value> = list
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter(|e| e["series_id"] == series_id)
+        .collect();
+    assert_eq!(standups.len(), 3);
+    assert_eq!(standups[1]["id"], target_id);
+    assert_eq!(standups[1]["start"], h.fmt_local(2030, 1, 14, 11, 0, 0));
+}
+
+fn update_span_future_changes_tail(h: &Harness) {
+    let standup = add_standup(h, h.calendar_id());
+    let series_id = standup["series_id"].as_str().expect("series_id");
+    let third_id = format!("{series_id}@{}", h.local_ts(2030, 1, 21, 9, 0, 0));
+
+    let updated = h.run_json(&[
+        "update",
+        &third_id,
+        "--span",
+        "future",
+        "--title",
+        "New standup",
+        "--start",
+        "2030-01-21T10:00",
+        "--duration",
+        "30m",
+    ]);
+
+    let new_series_id = updated["series_id"].as_str().expect("new series_id");
+    assert_ne!(new_series_id, series_id);
+    assert_eq!(updated["title"], "New standup");
+    assert_eq!(updated["start"], h.fmt_local(2030, 1, 21, 10, 0, 0));
+    assert_eq!(updated["end"], h.fmt_local(2030, 1, 21, 10, 30, 0));
+
+    let all_events = h.run_json(&[
+        "events",
+        "--from",
+        "2030-01-01",
+        "--to",
+        "2030-04-01",
+        "--calendar",
+        h.calendar_id(),
+    ]);
+    let arr = all_events.as_array().expect("events array");
+    let old_tail: Vec<&Value> = arr.iter().filter(|e| e["series_id"] == series_id).collect();
+    let new_tail: Vec<&Value> = arr
+        .iter()
+        .filter(|e| e["series_id"] == new_series_id)
+        .collect();
+
+    assert_eq!(old_tail.len(), 2, "expected 2 old standups: {old_tail:?}");
+    assert_eq!(old_tail[0]["start"], h.fmt_local(2030, 1, 7, 9, 0, 0));
+    assert_eq!(old_tail[1]["start"], h.fmt_local(2030, 1, 14, 9, 0, 0));
+    assert!(old_tail.iter().all(|e| e["title"] == "Team standup"));
+
+    assert_eq!(new_tail.len(), 8, "expected 8 new standups: {new_tail:?}");
+    assert_eq!(new_tail[0]["start"], h.fmt_local(2030, 1, 21, 10, 0, 0));
+    assert_eq!(new_tail[0]["end"], h.fmt_local(2030, 1, 21, 10, 30, 0));
+    assert_eq!(new_tail[7]["start"], h.fmt_local(2030, 3, 11, 10, 0, 0));
+    assert!(new_tail.iter().all(|e| e["title"] == "New standup"));
+}
+
+fn update_span_all_changes_series(h: &Harness) {
+    let standup = add_standup(h, h.calendar_id());
+    let series_id = standup["series_id"].as_str().expect("series_id");
+    let second_id = format!("{series_id}@{}", h.local_ts(2030, 1, 14, 9, 0, 0));
+
+    let updated = h.run_json(&[
+        "update",
+        &second_id,
+        "--span",
+        "all",
+        "--title",
+        "All standup",
+        "--start",
+        "2030-01-14T10:00",
+        "--duration",
+        "30m",
+    ]);
+    assert_eq!(updated["series_id"], series_id);
+    assert_eq!(updated["title"], "All standup");
+    assert_eq!(updated["start"], h.fmt_local(2030, 1, 14, 10, 0, 0));
+    assert_eq!(updated["end"], h.fmt_local(2030, 1, 14, 10, 30, 0));
+
+    let all_events = h.run_json(&[
+        "events",
+        "--from",
+        "2030-01-01",
+        "--to",
+        "2030-04-01",
+        "--calendar",
+        h.calendar_id(),
+    ]);
+    let standups: Vec<&Value> = all_events
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["series_id"] == series_id)
+        .collect();
+    assert_eq!(standups.len(), 10);
+    assert_eq!(standups[0]["start"], h.fmt_local(2030, 1, 7, 10, 0, 0));
+    assert_eq!(standups[0]["end"], h.fmt_local(2030, 1, 7, 10, 30, 0));
+    assert_eq!(standups[1]["start"], h.fmt_local(2030, 1, 14, 10, 0, 0));
+    assert!(standups.iter().all(|e| e["title"] == "All standup"));
+}
+
+fn delete_span_this_future_all(h: &Harness) {
+    let standup = add_standup(h, h.calendar_id());
+    let series_id = standup["series_id"].as_str().expect("series_id");
+
+    let count_standups = || -> usize {
+        let evts = h.run_json(&[
+            "events",
+            "--from",
+            "2030-01-01",
+            "--to",
+            "2030-04-01",
+            "--calendar",
+            h.calendar_id(),
+        ]);
+        evts.as_array()
+            .expect("array")
+            .iter()
+            .filter(|e| e["series_id"] == series_id)
+            .count()
+    };
+
+    assert_eq!(count_standups(), 10);
+
+    // Delete 5th occurrence with --span this -> 9 left.
+    let fifth_id = format!("{series_id}@{}", h.local_ts(2030, 2, 4, 9, 0, 0));
+    let del_one = h.run_json(&["delete", &fifth_id, "--span", "this"]);
+    assert_eq!(
+        del_one,
+        json!({
+            "deleted": fifth_id,
+            "span": "this"
+        })
+    );
+    assert_eq!(count_standups(), 9);
+
+    // Delete future from the 3rd occurrence -> leaves 2 (Jan 7 and Jan 14).
+    let third_id = format!("{series_id}@{}", h.local_ts(2030, 1, 21, 9, 0, 0));
+    let del_future = h.run_json(&["delete", &third_id, "--span", "future"]);
+    assert_eq!(
+        del_future,
+        json!({
+            "deleted": third_id,
+            "span": "future"
+        })
+    );
+    assert_eq!(count_standups(), 2);
+
+    // Delete 1st occurrence with --span this -> leaves 1 (Jan 14);
+    // `get <bare series_id>` returns that first remaining occurrence.
+    let first_id = format!("{series_id}@{}", h.local_ts(2030, 1, 7, 9, 0, 0));
+    let second_id = format!("{series_id}@{}", h.local_ts(2030, 1, 14, 9, 0, 0));
+    let del_first = h.run_json(&["delete", &first_id, "--span", "this"]);
+    assert_eq!(
+        del_first,
+        json!({
+            "deleted": first_id,
+            "span": "this"
+        })
+    );
+    assert_eq!(count_standups(), 1);
+
+    let first_remaining = h.run_json(&["get", series_id]);
+    assert_eq!(first_remaining["id"], second_id);
+    assert_eq!(first_remaining["series_id"], series_id);
+    assert_eq!(first_remaining["start"], h.fmt_local(2030, 1, 14, 9, 0, 0));
+
+    // Delete all -> leaves 0, and `get <bare series_id>` exits 12.
+    let del_all = h.run_json(&["delete", series_id, "--span", "all"]);
+    assert_eq!(
+        del_all,
+        json!({
+            "deleted": series_id,
+            "span": "all"
+        })
+    );
+    assert_eq!(count_standups(), 0);
+
+    let after = h.run(&["get", series_id]);
+    assert_eq!(after.status.code(), Some(12));
+    assert_eq!(parse_stderr_error(&after)["error"]["code"], "not_found");
+}
+
+fn ambiguous_bare_series_id_exits_14(h: &Harness) {
+    // Case 1: first occurrence deleted -> bare series id with --span this or --span future is
+    // ambiguous (14), while --span all still works.
+    let standup1 = add_standup(h, h.calendar_id());
+    let series1 = standup1["series_id"].as_str().expect("series1");
+    let first1 = format!("{series1}@{}", h.local_ts(2030, 1, 7, 9, 0, 0));
+    let _ = h.run_json(&["delete", &first1, "--span", "this"]);
+
+    for args in [
+        vec!["update", series1, "--span", "this", "--title", "X"],
+        vec!["delete", series1, "--span", "this"],
+        vec!["update", series1, "--span", "future", "--title", "X"],
+        vec!["delete", series1, "--span", "future"],
+    ] {
+        let out = h.run(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(14),
+            "expected exit 14 for {args:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(parse_stderr_error(&out)["error"]["code"], "invalid_input");
+    }
+
+    let ok_all = h.run_json(&["update", series1, "--span", "all", "--title", "Renamed all"]);
+    assert_eq!(ok_all["title"], "Renamed all");
+
+    // Case 2: first occurrence detached via --span this -> bare series id with --span this exits 14.
+    let standup2 = add_standup(h, h.calendar_id());
+    let series2 = standup2["series_id"].as_str().expect("series2");
+    let first2 = format!("{series2}@{}", h.local_ts(2030, 1, 7, 9, 0, 0));
+    let _ = h.run_json(&[
+        "update",
+        &first2,
+        "--span",
+        "this",
+        "--title",
+        "Detached first",
+    ]);
+
+    let out_detached = h.run(&["update", series2, "--span", "this", "--title", "Y"]);
+    assert_eq!(
+        out_detached.status.code(),
+        Some(14),
+        "expected exit 14 for detached first occurrence, stderr: {}",
+        String::from_utf8_lossy(&out_detached.stderr)
+    );
+    assert_eq!(
+        parse_stderr_error(&out_detached)["error"]["code"],
+        "invalid_input"
+    );
+}
+
+fn unknown_id_write_exits_12(h: &Harness) {
+    let standup = add_standup(h, h.calendar_id());
+    let series_id = standup["series_id"].as_str().expect("series_id");
+    let wrong_occ = format!("{series_id}@{}", h.local_ts(2030, 1, 14, 9, 30, 0));
+
+    for args in [
+        vec!["update", "nope", "--title", "X"],
+        vec!["delete", "nope"],
+        vec!["update", &wrong_occ, "--title", "X"],
+        vec!["delete", &wrong_occ],
+        vec![
+            "add",
+            "--calendar",
+            "NoSuchCalendar",
+            "--title",
+            "X",
+            "--start",
+            "2030-02-01T12:00",
+            "--duration",
+            "1h",
+        ],
+    ] {
+        let out = h.run(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(12),
+            "expected exit 12 for {args:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        assert_eq!(parse_stderr_error(&out)["error"]["code"], "not_found");
+    }
+}
+
+fn add_recurring_event_expands(h: &Harness) {
+    let created = h.run_json(&[
+        "add",
+        "--calendar",
+        h.calendar_id(),
+        "--title",
+        "Tuesday sync",
+        "--start",
+        "2030-02-05T09:00",
+        "--duration",
+        "30m",
+        "--repeat",
+        "FREQ=WEEKLY;BYDAY=TU;COUNT=3",
+    ]);
+    let series_id = created["series_id"].as_str().expect("series_id");
+    assert_eq!(
+        created["id"],
+        format!("{series_id}@{}", h.local_ts(2030, 2, 5, 9, 0, 0))
+    );
+    assert_eq!(created["recurrence"], "FREQ=WEEKLY;BYDAY=TU;COUNT=3");
+
+    let events = h.run_json(&[
+        "events",
+        "--from",
+        "2030-02-01",
+        "--to",
+        "2030-03-01",
+        "--calendar",
+        h.calendar_id(),
+    ]);
+    let occs: Vec<&Value> = events
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter(|e| e["series_id"] == series_id)
+        .collect();
+    assert_eq!(occs.len(), 3);
+    let starts: Vec<&str> = occs
+        .iter()
+        .map(|e| e["start"].as_str().expect("start"))
+        .collect();
+    assert_eq!(
+        starts,
+        vec![
+            h.fmt_local(2030, 2, 5, 9, 0, 0),
+            h.fmt_local(2030, 2, 12, 9, 0, 0),
+            h.fmt_local(2030, 2, 19, 9, 0, 0),
+        ]
+    );
+}
+
+fn add_repeat_expands_full_rrule_subset_and_dst(h: &Harness) {
+    let list_series = |series_id: &str, from: &str, to: &str| -> Vec<Value> {
+        let evts = h.run_json(&[
+            "events",
+            "--from",
+            from,
+            "--to",
+            to,
+            "--calendar",
+            h.calendar_id(),
+        ]);
+        evts.as_array()
+            .expect("array")
+            .iter()
+            .filter(|e| e["series_id"] == series_id)
+            .cloned()
+            .collect()
+    };
+
+    // 1. FREQ=DAILY;INTERVAL=2;COUNT=3
+    let daily = h.run_json(&[
+        "add",
+        "--calendar",
+        h.calendar_id(),
+        "--title",
+        "Every other day",
+        "--start",
+        "2030-03-01T10:00",
+        "--duration",
+        "1h",
+        "--repeat",
+        "FREQ=DAILY;INTERVAL=2;COUNT=3",
+    ]);
+    let daily_occs = list_series(
+        daily["series_id"].as_str().expect("series_id"),
+        "2030-03-01",
+        "2030-03-10",
+    );
+    assert_eq!(
+        daily_occs
+            .iter()
+            .map(|e| e["start"].as_str().expect("start"))
+            .collect::<Vec<_>>(),
+        vec![
+            h.fmt_local(2030, 3, 1, 10, 0, 0),
+            h.fmt_local(2030, 3, 3, 10, 0, 0),
+            h.fmt_local(2030, 3, 5, 10, 0, 0),
+        ]
+    );
+
+    // 2a. FREQ=WEEKLY;BYDAY=TU;UNTIL=<YYYYMMDD> (inclusive boundary)
+    let until_date = h.run_json(&[
+        "add",
+        "--calendar",
+        h.calendar_id(),
+        "--title",
+        "Tuesday until date",
+        "--start",
+        "2030-04-02T09:00",
+        "--duration",
+        "30m",
+        "--repeat",
+        "FREQ=WEEKLY;BYDAY=TU;UNTIL=20300416",
+    ]);
+    let until_date_occs = list_series(
+        until_date["series_id"].as_str().expect("series_id"),
+        "2030-04-01",
+        "2030-05-01",
+    );
+    assert_eq!(
+        until_date_occs
+            .iter()
+            .map(|e| e["start"].as_str().expect("start"))
+            .collect::<Vec<_>>(),
+        vec![
+            h.fmt_local(2030, 4, 2, 9, 0, 0),
+            h.fmt_local(2030, 4, 9, 9, 0, 0),
+            h.fmt_local(2030, 4, 16, 9, 0, 0),
+        ]
+    );
+
+    // 2b. FREQ=WEEKLY;BYDAY=TU;UNTIL=<YYYYMMDDTHHMMSSZ> (inclusive boundary)
+    let until_utc_ts = h.local_ts(2030, 5, 21, 9, 0, 0);
+    let until_utc_dt = TimeZone::UTC.to_datetime(until_utc_ts);
+    let until_utc_rrule = format!(
+        "FREQ=WEEKLY;BYDAY=TU;UNTIL={:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        until_utc_dt.year(),
+        until_utc_dt.month(),
+        until_utc_dt.day(),
+        until_utc_dt.hour(),
+        until_utc_dt.minute(),
+        until_utc_dt.second(),
+    );
+    let until_utc = h.run_json(&[
+        "add",
+        "--calendar",
+        h.calendar_id(),
+        "--title",
+        "Tuesday until utc",
+        "--start",
+        "2030-05-07T09:00",
+        "--duration",
+        "30m",
+        "--repeat",
+        &until_utc_rrule,
+    ]);
+    let until_utc_occs = list_series(
+        until_utc["series_id"].as_str().expect("series_id"),
+        "2030-05-01",
+        "2030-06-01",
+    );
+    assert_eq!(
+        until_utc_occs
+            .iter()
+            .map(|e| e["start"].as_str().expect("start"))
+            .collect::<Vec<_>>(),
+        vec![
+            h.fmt_local(2030, 5, 7, 9, 0, 0),
+            h.fmt_local(2030, 5, 14, 9, 0, 0),
+            h.fmt_local(2030, 5, 21, 9, 0, 0),
+        ]
+    );
+
+    // 3. FREQ=MONTHLY;BYMONTHDAY=31 (RFC 5545 skips short months: Feb, Apr)
+    let monthly = h.run_json(&[
+        "add",
+        "--calendar",
+        h.calendar_id(),
+        "--title",
+        "Month-end 31st",
+        "--start",
+        "2030-01-31T10:00",
+        "--duration",
+        "1h",
+        "--repeat",
+        "FREQ=MONTHLY;BYMONTHDAY=31;COUNT=3",
+    ]);
+    let monthly_occs = list_series(
+        monthly["series_id"].as_str().expect("series_id"),
+        "2030-01-01",
+        "2030-07-01",
+    );
+    assert_eq!(
+        monthly_occs
+            .iter()
+            .map(|e| e["start"].as_str().expect("start"))
+            .collect::<Vec<_>>(),
+        vec![
+            h.fmt_local(2030, 1, 31, 10, 0, 0),
+            h.fmt_local(2030, 3, 31, 10, 0, 0),
+            h.fmt_local(2030, 5, 31, 10, 0, 0),
+        ]
+    );
+
+    // 4. FREQ=MONTHLY;BYMONTHDAY=-1 (negative monthday: last day of each month)
+    let neg_monthly = h.run_json(&[
+        "add",
+        "--calendar",
+        h.calendar_id(),
+        "--title",
+        "Last day of month",
+        "--start",
+        "2030-01-31T11:00",
+        "--duration",
+        "30m",
+        "--repeat",
+        "FREQ=MONTHLY;BYMONTHDAY=-1;COUNT=2",
+    ]);
+    let neg_monthly_occs = list_series(
+        neg_monthly["series_id"].as_str().expect("series_id"),
+        "2030-01-01",
+        "2030-04-01",
+    );
+    assert_eq!(
+        neg_monthly_occs
+            .iter()
+            .map(|e| e["start"].as_str().expect("start"))
+            .collect::<Vec<_>>(),
+        vec![
+            h.fmt_local(2030, 1, 31, 11, 0, 0),
+            h.fmt_local(2030, 2, 28, 11, 0, 0),
+        ]
+    );
+
+    // 5. FREQ=YEARLY
+    let yearly = h.run_json(&[
+        "add",
+        "--calendar",
+        h.calendar_id(),
+        "--title",
+        "Anniversary",
+        "--start",
+        "2030-06-15T18:00",
+        "--duration",
+        "2h",
+        "--repeat",
+        "FREQ=YEARLY;COUNT=3",
+    ]);
+    let yearly_occs = list_series(
+        yearly["series_id"].as_str().expect("series_id"),
+        "2030-01-01",
+        "2034-01-01",
+    );
+    assert_eq!(
+        yearly_occs
+            .iter()
+            .map(|e| e["start"].as_str().expect("start"))
+            .collect::<Vec<_>>(),
+        vec![
+            h.fmt_local(2030, 6, 15, 18, 0, 0),
+            h.fmt_local(2031, 6, 15, 18, 0, 0),
+            h.fmt_local(2032, 6, 15, 18, 0, 0),
+        ]
+    );
+
+    // 6. Weekly series crossing Europe/Rome DST transition (Sunday 2030-03-31):
+    // local time stays 09:00 while offset shifts +01:00 -> +02:00 and UTC id suffix shifts 08:00Z -> 07:00Z.
+    let dst = h.run_json(&[
+        "add",
+        "--calendar",
+        h.calendar_id(),
+        "--title",
+        "DST weekly",
+        "--start",
+        "2030-03-25T09:00",
+        "--duration",
+        "15m",
+        "--repeat",
+        "FREQ=WEEKLY;BYDAY=MO;COUNT=3",
+    ]);
+    let dst_series = dst["series_id"].as_str().expect("series_id");
+    let dst_occs = list_series(dst_series, "2030-03-20", "2030-04-15");
+    assert_eq!(
+        dst_occs
+            .iter()
+            .map(|e| e["start"].as_str().expect("start"))
+            .collect::<Vec<_>>(),
+        vec![
+            h.fmt_local(2030, 3, 25, 9, 0, 0),
+            h.fmt_local(2030, 4, 1, 9, 0, 0),
+            h.fmt_local(2030, 4, 8, 9, 0, 0),
+        ]
+    );
+    assert_eq!(
+        dst_occs
+            .iter()
+            .map(|e| e["id"].as_str().expect("id"))
+            .collect::<Vec<_>>(),
+        vec![
+            format!("{dst_series}@{}", h.local_ts(2030, 3, 25, 9, 0, 0)),
+            format!("{dst_series}@{}", h.local_ts(2030, 4, 1, 9, 0, 0)),
+            format!("{dst_series}@{}", h.local_ts(2030, 4, 8, 9, 0, 0)),
+        ]
+    );
+    if h.tz().iana_name() == Some("Europe/Rome") {
+        assert_eq!(
+            dst_occs
+                .iter()
+                .map(|e| e["id"].as_str().expect("id"))
+                .collect::<Vec<_>>(),
+            vec![
+                format!("{dst_series}@2030-03-25T08:00:00Z"),
+                format!("{dst_series}@2030-04-01T07:00:00Z"),
+                format!("{dst_series}@2030-04-08T07:00:00Z"),
+            ]
+        );
+    }
+}
+
+fn update_no_repeat_clears_recurrence(h: &Harness) {
+    let standup = add_standup(h, h.calendar_id());
+    let series_id = standup["series_id"].as_str().expect("series_id");
+
+    // --no-repeat requires --span all; with this or future it exits 14.
+    for span in ["this", "future"] {
+        let bad = h.run(&["update", series_id, "--no-repeat", "--span", span]);
+        assert_eq!(
+            bad.status.code(),
+            Some(14),
+            "expected exit 14 for --no-repeat --span {span}, stderr: {}",
+            String::from_utf8_lossy(&bad.stderr)
+        );
+        assert_eq!(parse_stderr_error(&bad)["error"]["code"], "invalid_input");
+    }
+
+    // --no-repeat + --repeat is a clap conflict (exit 2).
+    let conflict = h.run(&[
+        "update",
+        series_id,
+        "--no-repeat",
+        "--repeat",
+        "FREQ=DAILY;COUNT=2",
+        "--span",
+        "all",
+    ]);
+    assert_eq!(conflict.status.code(), Some(2));
+    assert_eq!(parse_stderr_error(&conflict)["error"]["code"], "usage");
+
+    // --no-repeat with --span all turns the series into a single event at the first occurrence.
+    let single = h.run_json(&["update", series_id, "--no-repeat", "--span", "all"]);
+    assert_eq!(single["id"], series_id);
+    assert_eq!(single["series_id"], series_id);
+    assert!(single["recurrence"].is_null());
+    assert_eq!(single["start"], h.fmt_local(2030, 1, 7, 9, 0, 0));
+    assert_eq!(single["end"], h.fmt_local(2030, 1, 7, 9, 15, 0));
+
+    let events = h.run_json(&[
+        "events",
+        "--from",
+        "2030-01-01",
+        "--to",
+        "2030-04-01",
+        "--calendar",
+        h.calendar_id(),
+    ]);
+    let standups: Vec<&Value> = events
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter(|e| e["series_id"] == series_id)
+        .collect();
+    assert_eq!(standups.len(), 1);
+    assert_eq!(standups[0]["id"], series_id);
+    assert!(standups[0]["recurrence"].is_null());
+}
+
+seam2_test!(add_returns_created_event);
+seam2_test!(add_all_day_event);
+seam2_test!(write_to_read_only_calendar_exits_14);
+seam2_test!(delete_returns_id_and_span);
+seam2_test!(update_changes_only_passed_fields);
+seam2_test!(update_span_this_changes_one_occurrence);
+seam2_test!(update_span_future_changes_tail);
+seam2_test!(update_span_all_changes_series);
+seam2_test!(delete_span_this_future_all);
+seam2_test!(ambiguous_bare_series_id_exits_14);
+seam2_test!(unknown_id_write_exits_12);
+seam2_test!(add_recurring_event_expands);
+seam2_test!(add_repeat_expands_full_rrule_subset_and_dst);
+seam2_test!(update_no_repeat_clears_recurrence);

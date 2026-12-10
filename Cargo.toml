@@ -17,8 +17,8 @@ libc = "0.2"
 objc2 = "0.6"
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFBase", "CFCGTypes", "CFString", "std"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGColor", "CGColorSpace", "std"] }
-objc2-event-kit = { version = "0.3", default-features = false, features = ["EKCalendar", "EKEventStore", "EKObject", "EKSource", "EKTypes", "block2", "objc2-core-graphics", "std"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSError", "NSObjCRuntime", "NSPort", "NSRunLoop", "NSString", "std"] }
+objc2-event-kit = { version = "0.3", default-features = false, features = ["EKAlarm", "EKCalendar", "EKCalendarItem", "EKError", "EKEvent", "EKEventStore", "EKObject", "EKParticipant", "EKRecurrenceDayOfWeek", "EKRecurrenceEnd", "EKRecurrenceRule", "EKSource", "EKTypes", "block2", "objc2-core-graphics", "std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSDate", "NSDictionary", "NSError", "NSObjCRuntime", "NSPort", "NSRunLoop", "NSString", "NSTimeZone", "NSURL", "NSValue", "std"] }
 
 [dev-dependencies]
 tempfile = "3"
