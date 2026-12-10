@@ -1114,4 +1114,28 @@ mod tests {
             assert_eq!(local.minute(), 0);
         }
     }
+
+    #[test]
+    fn to_rrule_string_round_trips_and_counts_before() {
+        for raw in [
+            "FREQ=DAILY;INTERVAL=2;COUNT=3",
+            "FREQ=WEEKLY;BYDAY=MO,WE,FR;UNTIL=20300430",
+            "FREQ=WEEKLY;BYDAY=TU;UNTIL=20300121T075959Z",
+            "FREQ=MONTHLY;BYMONTHDAY=1,15,-1;COUNT=6",
+            "FREQ=YEARLY",
+        ] {
+            let parsed = RRule::parse(raw).unwrap();
+            let serialized = parsed.to_rrule_string();
+            assert_eq!(serialized, raw);
+            assert_eq!(RRule::parse(&serialized).unwrap(), parsed);
+        }
+
+        let rome = tz("Europe/Rome");
+        let rule = RRule::parse("FREQ=WEEKLY;BYDAY=MO;COUNT=10").unwrap();
+        let dtstart = DateTime::constant(2030, 1, 7, 9, 0, 0, 0);
+        let third_start = rome
+            .to_timestamp(DateTime::constant(2030, 1, 21, 9, 0, 0, 0))
+            .unwrap();
+        assert_eq!(rule.count_timed_before(dtstart, &rome, third_start), 2);
+    }
 }

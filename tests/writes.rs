@@ -913,3 +913,447 @@ fn unknown_id_write_exits_12() {
         assert_eq!(parse_stderr_error(&out)["error"]["code"], "not_found");
     }
 }
+
+#[test]
+fn add_recurring_event_expands() {
+    let tz = "Europe/Rome";
+    let daemon = Daemon::start_with_env(&[("TZ", tz)]);
+
+    let created = run_json(
+        &[
+            "add",
+            "--calendar",
+            "Home",
+            "--title",
+            "Tuesday sync",
+            "--start",
+            "2030-02-05T09:00",
+            "--duration",
+            "30m",
+            "--repeat",
+            "FREQ=WEEKLY;BYDAY=TU;COUNT=3",
+        ],
+        &daemon,
+        tz,
+    );
+    let series_id = created["series_id"].as_str().expect("series_id");
+    assert_eq!(created["id"], format!("{series_id}@2030-02-05T08:00:00Z"));
+    assert_eq!(created["recurrence"], "FREQ=WEEKLY;BYDAY=TU;COUNT=3");
+
+    let events = run_json(
+        &[
+            "events",
+            "--from",
+            "2030-02-01",
+            "--to",
+            "2030-03-01",
+            "--calendar",
+            "Home",
+        ],
+        &daemon,
+        tz,
+    );
+    let occs: Vec<&Value> = events
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter(|e| e["series_id"] == series_id)
+        .collect();
+    assert_eq!(occs.len(), 3);
+    let starts: Vec<&str> = occs
+        .iter()
+        .map(|e| e["start"].as_str().expect("start"))
+        .collect();
+    assert_eq!(
+        starts,
+        vec![
+            "2030-02-05T09:00:00+01:00",
+            "2030-02-12T09:00:00+01:00",
+            "2030-02-19T09:00:00+01:00",
+        ]
+    );
+}
+
+#[test]
+fn add_repeat_expands_full_rrule_subset_and_dst() {
+    let tz = "Europe/Rome";
+    let daemon = Daemon::start_with_env(&[("TZ", tz)]);
+
+    let list_series = |daemon: &Daemon, series_id: &str, from: &str, to: &str| -> Vec<Value> {
+        let evts = run_json(
+            &["events", "--from", from, "--to", to, "--calendar", "Home"],
+            daemon,
+            tz,
+        );
+        evts.as_array()
+            .expect("array")
+            .iter()
+            .filter(|e| e["series_id"] == series_id)
+            .cloned()
+            .collect()
+    };
+
+    // 1. FREQ=DAILY;INTERVAL=2;COUNT=3
+    let daily = run_json(
+        &[
+            "add",
+            "--calendar",
+            "Home",
+            "--title",
+            "Every other day",
+            "--start",
+            "2030-03-01T10:00",
+            "--duration",
+            "1h",
+            "--repeat",
+            "FREQ=DAILY;INTERVAL=2;COUNT=3",
+        ],
+        &daemon,
+        tz,
+    );
+    let daily_occs = list_series(
+        &daemon,
+        daily["series_id"].as_str().expect("series_id"),
+        "2030-03-01",
+        "2030-03-10",
+    );
+    assert_eq!(
+        daily_occs
+            .iter()
+            .map(|e| e["start"].as_str().expect("start"))
+            .collect::<Vec<_>>(),
+        vec![
+            "2030-03-01T10:00:00+01:00",
+            "2030-03-03T10:00:00+01:00",
+            "2030-03-05T10:00:00+01:00",
+        ]
+    );
+
+    // 2a. FREQ=WEEKLY;BYDAY=TU;UNTIL=<YYYYMMDD> (inclusive boundary)
+    let until_date = run_json(
+        &[
+            "add",
+            "--calendar",
+            "Home",
+            "--title",
+            "Tuesday until date",
+            "--start",
+            "2030-04-02T09:00",
+            "--duration",
+            "30m",
+            "--repeat",
+            "FREQ=WEEKLY;BYDAY=TU;UNTIL=20300416",
+        ],
+        &daemon,
+        tz,
+    );
+    let until_date_occs = list_series(
+        &daemon,
+        until_date["series_id"].as_str().expect("series_id"),
+        "2030-04-01",
+        "2030-05-01",
+    );
+    assert_eq!(
+        until_date_occs
+            .iter()
+            .map(|e| e["start"].as_str().expect("start"))
+            .collect::<Vec<_>>(),
+        vec![
+            "2030-04-02T09:00:00+02:00",
+            "2030-04-09T09:00:00+02:00",
+            "2030-04-16T09:00:00+02:00",
+        ]
+    );
+
+    // 2b. FREQ=WEEKLY;BYDAY=TU;UNTIL=<YYYYMMDDTHHMMSSZ> (inclusive boundary)
+    let until_utc = run_json(
+        &[
+            "add",
+            "--calendar",
+            "Home",
+            "--title",
+            "Tuesday until utc",
+            "--start",
+            "2030-05-07T09:00",
+            "--duration",
+            "30m",
+            "--repeat",
+            "FREQ=WEEKLY;BYDAY=TU;UNTIL=20300521T070000Z",
+        ],
+        &daemon,
+        tz,
+    );
+    let until_utc_occs = list_series(
+        &daemon,
+        until_utc["series_id"].as_str().expect("series_id"),
+        "2030-05-01",
+        "2030-06-01",
+    );
+    assert_eq!(
+        until_utc_occs
+            .iter()
+            .map(|e| e["start"].as_str().expect("start"))
+            .collect::<Vec<_>>(),
+        vec![
+            "2030-05-07T09:00:00+02:00",
+            "2030-05-14T09:00:00+02:00",
+            "2030-05-21T09:00:00+02:00",
+        ]
+    );
+
+    // 3. FREQ=MONTHLY;BYMONTHDAY=31 (RFC 5545 skips short months: Feb, Apr)
+    let monthly = run_json(
+        &[
+            "add",
+            "--calendar",
+            "Home",
+            "--title",
+            "Month-end 31st",
+            "--start",
+            "2030-01-31T10:00",
+            "--duration",
+            "1h",
+            "--repeat",
+            "FREQ=MONTHLY;BYMONTHDAY=31;COUNT=3",
+        ],
+        &daemon,
+        tz,
+    );
+    let monthly_occs = list_series(
+        &daemon,
+        monthly["series_id"].as_str().expect("series_id"),
+        "2030-01-01",
+        "2030-07-01",
+    );
+    assert_eq!(
+        monthly_occs
+            .iter()
+            .map(|e| e["start"].as_str().expect("start"))
+            .collect::<Vec<_>>(),
+        vec![
+            "2030-01-31T10:00:00+01:00",
+            "2030-03-31T10:00:00+02:00",
+            "2030-05-31T10:00:00+02:00",
+        ]
+    );
+
+    // 4. FREQ=YEARLY
+    let yearly = run_json(
+        &[
+            "add",
+            "--calendar",
+            "Home",
+            "--title",
+            "Anniversary",
+            "--start",
+            "2030-06-15T18:00",
+            "--duration",
+            "2h",
+            "--repeat",
+            "FREQ=YEARLY;COUNT=3",
+        ],
+        &daemon,
+        tz,
+    );
+    let yearly_occs = list_series(
+        &daemon,
+        yearly["series_id"].as_str().expect("series_id"),
+        "2030-01-01",
+        "2034-01-01",
+    );
+    assert_eq!(
+        yearly_occs
+            .iter()
+            .map(|e| e["start"].as_str().expect("start"))
+            .collect::<Vec<_>>(),
+        vec![
+            "2030-06-15T18:00:00+02:00",
+            "2031-06-15T18:00:00+02:00",
+            "2032-06-15T18:00:00+02:00",
+        ]
+    );
+
+    // 5. Weekly series crossing Europe/Rome DST transition (Sunday 2030-03-31):
+    // local time stays 09:00 while offset shifts +01:00 -> +02:00 and UTC id suffix shifts 08:00Z -> 07:00Z.
+    let dst = run_json(
+        &[
+            "add",
+            "--calendar",
+            "Home",
+            "--title",
+            "DST weekly",
+            "--start",
+            "2030-03-25T09:00",
+            "--duration",
+            "15m",
+            "--repeat",
+            "FREQ=WEEKLY;BYDAY=MO;COUNT=3",
+        ],
+        &daemon,
+        tz,
+    );
+    let dst_series = dst["series_id"].as_str().expect("series_id");
+    let dst_occs = list_series(&daemon, dst_series, "2030-03-20", "2030-04-15");
+    assert_eq!(
+        dst_occs
+            .iter()
+            .map(|e| e["start"].as_str().expect("start"))
+            .collect::<Vec<_>>(),
+        vec![
+            "2030-03-25T09:00:00+01:00",
+            "2030-04-01T09:00:00+02:00",
+            "2030-04-08T09:00:00+02:00",
+        ]
+    );
+    assert_eq!(
+        dst_occs
+            .iter()
+            .map(|e| e["id"].as_str().expect("id"))
+            .collect::<Vec<_>>(),
+        vec![
+            format!("{dst_series}@2030-03-25T08:00:00Z"),
+            format!("{dst_series}@2030-04-01T07:00:00Z"),
+            format!("{dst_series}@2030-04-08T07:00:00Z"),
+        ]
+    );
+}
+
+#[test]
+fn update_no_repeat_clears_recurrence() {
+    let tz = "Europe/Rome";
+    let daemon = Daemon::start_with_env(&[("TZ", tz)]);
+
+    // --no-repeat requires --span all; with this or future it exits 14.
+    for span in ["this", "future"] {
+        let bad = run_calctl_env(
+            &["update", "evt-standup", "--no-repeat", "--span", span],
+            daemon.socket_dir(),
+            &[("TZ", tz)],
+        );
+        assert_eq!(
+            bad.status.code(),
+            Some(14),
+            "expected exit 14 for --no-repeat --span {span}, stderr: {}",
+            String::from_utf8_lossy(&bad.stderr)
+        );
+        assert_eq!(parse_stderr_error(&bad)["error"]["code"], "invalid_input");
+    }
+
+    // --no-repeat + --repeat is a clap conflict (exit 2).
+    let conflict = run_calctl_env(
+        &[
+            "update",
+            "evt-standup",
+            "--no-repeat",
+            "--repeat",
+            "FREQ=DAILY;COUNT=2",
+            "--span",
+            "all",
+        ],
+        daemon.socket_dir(),
+        &[("TZ", tz)],
+    );
+    assert_eq!(conflict.status.code(), Some(2));
+    assert_eq!(parse_stderr_error(&conflict)["error"]["code"], "usage");
+
+    // --no-repeat with --span all turns the series into a single event at the first occurrence.
+    let single = run_json(
+        &["update", "evt-standup", "--no-repeat", "--span", "all"],
+        &daemon,
+        tz,
+    );
+    assert_eq!(single["id"], "evt-standup");
+    assert_eq!(single["series_id"], "evt-standup");
+    assert!(single["recurrence"].is_null());
+    assert_eq!(single["start"], "2030-01-07T09:00:00+01:00");
+    assert_eq!(single["end"], "2030-01-07T09:15:00+01:00");
+
+    let events = run_json(
+        &[
+            "events",
+            "--from",
+            "2030-01-01",
+            "--to",
+            "2030-04-01",
+            "--calendar",
+            "Work",
+        ],
+        &daemon,
+        tz,
+    );
+    let standups: Vec<&Value> = events
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter(|e| e["series_id"] == "evt-standup")
+        .collect();
+    assert_eq!(standups.len(), 1);
+    assert_eq!(standups[0]["id"], "evt-standup");
+    assert!(standups[0]["recurrence"].is_null());
+}
+
+#[test]
+fn unsupported_rrule_exits_14() {
+    let tz = "Europe/Rome";
+    let daemon = Daemon::start_with_env(&[("TZ", tz)]);
+
+    for bad_rule in [
+        "FREQ=HOURLY",
+        "FREQ=WEEKLY;BYSETPOS=1",
+        "FREQ=WEEKLY;BYDAY=2TU",
+        "FREQ=DAILY;COUNT=3;UNTIL=20300110",
+    ] {
+        let out_add = run_calctl_env(
+            &[
+                "add",
+                "--calendar",
+                "Home",
+                "--title",
+                "Bad rule",
+                "--start",
+                "2030-02-01T09:00",
+                "--duration",
+                "30m",
+                "--repeat",
+                bad_rule,
+            ],
+            daemon.socket_dir(),
+            &[("TZ", tz)],
+        );
+        assert_eq!(
+            out_add.status.code(),
+            Some(14),
+            "expected exit 14 for add --repeat {bad_rule}, stderr: {}",
+            String::from_utf8_lossy(&out_add.stderr)
+        );
+        assert!(out_add.stdout.is_empty());
+        assert_eq!(
+            parse_stderr_error(&out_add)["error"]["code"],
+            "invalid_input"
+        );
+
+        let out_upd = run_calctl_env(
+            &[
+                "update",
+                "evt-dentist",
+                "--span",
+                "all",
+                "--repeat",
+                bad_rule,
+            ],
+            daemon.socket_dir(),
+            &[("TZ", tz)],
+        );
+        assert_eq!(
+            out_upd.status.code(),
+            Some(14),
+            "expected exit 14 for update --repeat {bad_rule}, stderr: {}",
+            String::from_utf8_lossy(&out_upd.stderr)
+        );
+        assert!(out_upd.stdout.is_empty());
+        assert_eq!(
+            parse_stderr_error(&out_upd)["error"]["code"],
+            "invalid_input"
+        );
+    }
+}

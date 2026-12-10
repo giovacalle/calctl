@@ -155,8 +155,11 @@ enum Command {
         #[arg(long = "alarm", allow_hyphen_values = true)]
         alarms: Option<Vec<i64>>,
         /// Recurrence rule (RRULE without `RRULE:` prefix)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_repeat")]
         repeat: Option<String>,
+        /// Remove the recurrence rule (valid only with `--span all`)
+        #[arg(long, conflicts_with = "repeat")]
+        no_repeat: bool,
         /// Span for recurring events: this, future, or all
         #[arg(long, default_value = "this")]
         span: String,
@@ -493,6 +496,7 @@ fn run(command: Command) -> Result<Option<Value>, ErrorBody> {
             url,
             alarms,
             repeat,
+            no_repeat,
             span,
         } => {
             let tz = process_timezone();
@@ -558,6 +562,8 @@ fn run(command: Command) -> Result<Option<Value>, ErrorBody> {
             }
             if let Some(r) = repeat {
                 changes.insert("repeat".to_string(), json!(r));
+            } else if no_repeat {
+                changes.insert("repeat".to_string(), Value::Null);
             }
 
             let params = json!({
