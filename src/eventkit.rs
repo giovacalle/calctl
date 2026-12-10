@@ -435,8 +435,8 @@ fn ek_event_matches_series(ev: &EKEvent, series_id: &str) -> bool {
     if raw == series_id {
         return true;
     }
-    unsafe { ev.isDetached() }
-    &&strip_detached_rid(&raw) == series_id
+    let is_detached = unsafe { ev.isDetached() };
+    is_detached && strip_detached_rid(&raw) == series_id
 }
 
 fn ek_event_to_occurrence(
