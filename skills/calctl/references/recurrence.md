@@ -19,7 +19,7 @@
 
 Pick the narrowest span that matches the user's words: "this Tuesday's standup" is `this`, "from now on" is `future`, "the standup, every week" is `all`. When the words do not settle it, ask. The confirmation names the span in plain words ("only the March 10 occurrence", "March 10 and every later one", "every occurrence, past ones too").
 
-`update --span future` on a later occurrence **splits the series**: the targeted occurrence and everything after it become a new series with a new `series_id` and new ids, and the original series now ends before the split. Targeted at the first occurrence, it rewrites the whole series instead, which can drop earlier one-off edits to single occurrences. Say this in the confirmation. After any `future` update, re-read with `events` before a further change; a later `--span all` on either part reaches only that part.
+`update --span future` on a later occurrence **splits the series**: the targeted occurrence and everything after it become a new series with a new `series_id` and new ids, and the original series now ends before the split. Targeted at the first occurrence, it rewrites the whole series instead, which can drop earlier one-off edits to single occurrences and bring back occurrences deleted one at a time. Say this in the confirmation. After any `future` update, re-read with `events` before a further change; a later `--span all` on either part reaches only that part.
 
 On a non-recurring event `--span` has no effect.
 
