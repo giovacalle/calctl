@@ -553,13 +553,13 @@ fn query_ek_events_windowed(
     all
 }
 
-fn find_occurrence_in_window(
+fn find_ek_occurrence_in_window(
     store: &EKEventStore,
     series_id: &str,
     target: Timestamp,
     window_days: i64,
     display_tz: &TimeZone,
-) -> Result<Option<EventOccurrence>, StoreError> {
+) -> Result<Option<Retained<EKEvent>>, StoreError> {
     let delta = SignedDuration::from_secs(window_days * 86_400);
     let from = target.checked_sub(delta).unwrap_or(Timestamp::MIN);
     let to = target.checked_add(delta).unwrap_or(Timestamp::MAX);
@@ -573,10 +573,111 @@ fn find_occurrence_in_window(
         }
         let all_day = unsafe { ev.isAllDay() };
         if ek_event_occurrence_start(&ev, all_day, display_tz)? == Some(target) {
-            return Ok(Some(ek_event_to_occurrence(store, &ev, display_tz)?));
+            return Ok(Some(ev));
         }
     }
     Ok(None)
+}
+
+fn find_ek_occurrence(
+    store: &EKEventStore,
+    series_id: &str,
+    target: Timestamp,
+    display_tz: &TimeZone,
+) -> Result<Option<Retained<EKEvent>>, StoreError> {
+    if let Some(ev) = find_ek_occurrence_in_window(store, series_id, target, 1, display_tz)? {
+        return Ok(Some(ev));
+    }
+    find_ek_occurrence_in_window(store, series_id, target, 366, display_tz)
+}
+
+fn find_first_remaining_ek_occurrence(
+    store: &EKEventStore,
+    series_id: &str,
+    master: &EKEvent,
+    display_tz: &TimeZone,
+) -> Result<Option<Retained<EKEvent>>, StoreError> {
+    let anchor_ns =
+        unsafe { master.occurrenceDate() }.unwrap_or_else(|| unsafe { master.startDate() });
+    let anchor = nsdate_to_timestamp(&anchor_ns)?;
+    let search_start = anchor
+        .checked_sub(SignedDuration::from_secs(86_400))
+        .unwrap_or(anchor);
+    for years in [1_i64, 4_i64] {
+        let search_end = anchor
+            .checked_add(SignedDuration::from_secs(years * 366 * 86_400))
+            .unwrap_or(Timestamp::MAX);
+        let mut best: Option<(Option<Timestamp>, Retained<EKEvent>)> = None;
+        for ev in query_ek_events_windowed(store, search_start, search_end, None) {
+            let Some(ev_id) = (unsafe { ev.eventIdentifier() }) else {
+                continue;
+            };
+            if ev_id.to_string() != series_id {
+                continue;
+            }
+            let all_day = unsafe { ev.isAllDay() };
+            let occ_start = ek_event_occurrence_start(&ev, all_day, display_tz)?;
+            let is_earlier = match &best {
+                None => true,
+                Some((prev_start, _)) => occ_start < *prev_start,
+            };
+            if is_earlier {
+                best = Some((occ_start, ev));
+            }
+        }
+        if let Some((_, ev)) = best {
+            return Ok(Some(ev));
+        }
+    }
+    Ok(None)
+}
+
+fn ensure_event_calendar_writable(ev: &EKEvent) -> Result<(), StoreError> {
+    if let Some(cal) = unsafe { ev.calendar() }
+        && !unsafe { cal.allowsContentModifications() }
+    {
+        let title = unsafe { cal.title() }.to_string();
+        return Err(StoreError::InvalidInput(format!(
+            "calendar `{title}` is read-only"
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_target_ek_occurrence(
+    store: &EKEventStore,
+    series_id: &str,
+    master: &EKEvent,
+    occurrence_start: Option<Timestamp>,
+    display_tz: &TimeZone,
+) -> Result<Retained<EKEvent>, StoreError> {
+    match occurrence_start {
+        Some(ts) => find_ek_occurrence(store, series_id, ts, display_tz)?
+            .ok_or_else(|| StoreError::NotFound(format!("event not found: {series_id}@{ts}"))),
+        None => {
+            let ambiguous = || {
+                StoreError::InvalidInput(format!(
+                    "ambiguous bare series id `{series_id}`: first occurrence was deleted or detached; specify an occurrence id"
+                ))
+            };
+            if unsafe { master.isDetached() } {
+                return Err(ambiguous());
+            }
+            let all_day = unsafe { master.isAllDay() };
+            let Some(first_ts) = ek_event_occurrence_start(master, all_day, display_tz)? else {
+                return Err(StoreError::NotFound(format!(
+                    "event not found: {series_id}"
+                )));
+            };
+            let Some(found) = find_ek_occurrence(store, series_id, first_ts, display_tz)? else {
+                return Err(ambiguous());
+            };
+            if unsafe { found.isDetached() } {
+                return Err(ambiguous());
+            }
+            Ok(found)
+        }
+    }
 }
 
 impl CalendarStore for EventKitStore {
@@ -681,12 +782,10 @@ impl CalendarStore for EventKitStore {
                     if !is_recurring {
                         return Ok(None);
                     }
-                    if let Some(occ) =
-                        find_occurrence_in_window(&store, series_id, target, 1, display_tz)?
-                    {
-                        return Ok(Some(occ));
+                    match find_ek_occurrence(&store, series_id, target, display_tz)? {
+                        Some(ev) => Ok(Some(ek_event_to_occurrence(&store, &ev, display_tz)?)),
+                        None => Ok(None),
                     }
-                    find_occurrence_in_window(&store, series_id, target, 366, display_tz)
                 }
                 None => {
                     if !is_recurring {
@@ -695,39 +794,13 @@ impl CalendarStore for EventKitStore {
 
                     // Match seam 1: return the first remaining occurrence, searching
                     // across all calendars so detached/moved occurrences are found.
-                    let anchor_ns = unsafe { master.occurrenceDate() }
-                        .unwrap_or_else(|| unsafe { master.startDate() });
-                    let anchor = nsdate_to_timestamp(&anchor_ns)?;
-                    let search_start = anchor
-                        .checked_sub(SignedDuration::from_secs(86_400))
-                        .unwrap_or(anchor);
-                    for years in [1_i64, 4_i64] {
-                        let search_end = anchor
-                            .checked_add(SignedDuration::from_secs(years * 366 * 86_400))
-                            .unwrap_or(Timestamp::MAX);
-                        let mut best: Option<EventOccurrence> = None;
-                        for ev in query_ek_events_windowed(&store, search_start, search_end, None) {
-                            let Some(ev_id) = (unsafe { ev.eventIdentifier() }) else {
-                                continue;
-                            };
-                            if ev_id.to_string() != series_id {
-                                continue;
-                            }
-                            let occ = ek_event_to_occurrence(&store, &ev, display_tz)?;
-                            let is_earlier = match &best {
-                                None => true,
-                                Some(prev) => occ.occurrence_start < prev.occurrence_start,
-                            };
-                            if is_earlier {
-                                best = Some(occ);
-                            }
-                        }
-                        if best.is_some() {
-                            return Ok(best);
-                        }
+                    if let Some(first) =
+                        find_first_remaining_ek_occurrence(&store, series_id, &master, display_tz)?
+                    {
+                        return Ok(Some(ek_event_to_occurrence(&store, &first, display_tz)?));
                     }
 
-                    Ok(Some(ek_event_to_occurrence(&store, &master, display_tz)?))
+                    Ok(None)
                 }
             }
         })
@@ -859,15 +932,86 @@ impl CalendarStore for EventKitStore {
 
     fn delete_event(
         &self,
-        _series_id: &str,
-        _occurrence_start: Option<Timestamp>,
-        _span: WriteSpan,
-        _display_tz: &TimeZone,
+        series_id: &str,
+        occurrence_start: Option<Timestamp>,
+        span: WriteSpan,
+        display_tz: &TimeZone,
     ) -> Result<(), StoreError> {
         Self::check_permission()?;
-        Err(StoreError::Calendar(
-            "delete is not implemented on EventKit yet".into(),
-        ))
+
+        autoreleasepool(|_| {
+            let store = unsafe { EKEventStore::new() };
+            let ns_id = NSString::from_str(series_id);
+            let Some(master) = (unsafe { store.eventWithIdentifier(&ns_id) }) else {
+                return Err(StoreError::NotFound(format!(
+                    "event not found: {series_id}"
+                )));
+            };
+            ensure_event_calendar_writable(&master)?;
+
+            let is_recurring =
+                unsafe { master.hasRecurrenceRules() } || unsafe { master.isDetached() };
+
+            if !is_recurring {
+                if let Some(ts) = occurrence_start {
+                    return Err(StoreError::NotFound(format!(
+                        "event not found: {series_id}@{ts}"
+                    )));
+                }
+                unsafe { store.removeEvent_span_commit_error(&master, EKSpan::ThisEvent, true) }
+                    .map_err(|e| ns_error_to_store_error("failed to delete event", &e))?;
+                return Ok(());
+            }
+
+            match span {
+                WriteSpan::This => {
+                    let target = resolve_target_ek_occurrence(
+                        &store,
+                        series_id,
+                        &master,
+                        occurrence_start,
+                        display_tz,
+                    )?;
+                    ensure_event_calendar_writable(&target)?;
+                    unsafe {
+                        store.removeEvent_span_commit_error(&target, EKSpan::ThisEvent, true)
+                    }
+                    .map_err(|e| ns_error_to_store_error("failed to delete occurrence", &e))?;
+                    Ok(())
+                }
+                WriteSpan::Future => {
+                    let target = resolve_target_ek_occurrence(
+                        &store,
+                        series_id,
+                        &master,
+                        occurrence_start,
+                        display_tz,
+                    )?;
+                    ensure_event_calendar_writable(&target)?;
+                    unsafe {
+                        store.removeEvent_span_commit_error(&target, EKSpan::FutureEvents, true)
+                    }
+                    .map_err(|e| {
+                        ns_error_to_store_error("failed to delete future occurrences", &e)
+                    })?;
+                    Ok(())
+                }
+                WriteSpan::All => {
+                    if let Some(ts) = occurrence_start
+                        && find_ek_occurrence(&store, series_id, ts, display_tz)?.is_none()
+                    {
+                        return Err(StoreError::NotFound(format!(
+                            "event not found: {series_id}@{ts}"
+                        )));
+                    }
+                    unsafe {
+                        store.removeEvent_span_commit_error(&master, EKSpan::FutureEvents, true)
+                    }
+                    .map_err(|e| ns_error_to_store_error("failed to delete event series", &e))?;
+                    Ok(())
+                }
+            }
+        })
     }
 
     fn create_calendar(&self, title: &str) -> Result<Calendar, StoreError> {
@@ -942,9 +1086,36 @@ impl CalendarStore for EventKitStore {
 
 #[cfg(test)]
 mod tests {
+    use objc2_event_kit::EKErrorDomain;
+
     use super::*;
     use crate::core::{self, SocketKind};
     use crate::protocol::exit_code;
+
+    #[test]
+    fn ns_error_maps_to_calendar_error_with_localized_description() {
+        autoreleasepool(|_| {
+            let domain = unsafe { EKErrorDomain }.expect("EKErrorDomain static");
+            let err = unsafe { NSError::errorWithDomain_code_userInfo(domain, 1, None) };
+            let desc = err.localizedDescription().to_string();
+            assert!(!desc.is_empty(), "expected non-empty localizedDescription");
+
+            let mapped = ns_error_to_store_error("failed to save event", &err);
+            match mapped {
+                StoreError::Calendar(msg) => {
+                    assert!(
+                        msg.contains("failed to save event"),
+                        "missing context in message: {msg:?}"
+                    );
+                    assert!(
+                        msg.contains(&desc),
+                        "missing localizedDescription {desc:?} in {msg:?}"
+                    );
+                }
+                other => panic!("expected StoreError::Calendar, got {other:?}"),
+            }
+        });
+    }
 
     #[test]
     fn rgb_to_hex_formats_uppercase_and_clamps() {
