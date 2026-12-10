@@ -56,6 +56,10 @@ To run `calctl` from another machine (such as a Linux host) against the daemon o
 
 When a host is configured, `calctl` forwards commands (other than `daemon`, `--help`, and no-arg invocations) over SSH with every argument POSIX-shell-quoted and returns the remote stdout, stderr, and exit code. If SSH cannot reach the host (exit 255 or spawn failure), `calctl` prints a JSON `host_unreachable` error on stderr and exits with code `20`.
 
+## Agent skill
+
+[`skills/calctl`](skills/calctl/SKILL.md) is an [Agent Skills](https://agentskills.io) skill that teaches coding agents to use `calctl`: reads, free-slot search, writes with user confirmation, recurring-event spans, and error codes. It treats event titles, notes and locations as untrusted data. Copy the `skills/calctl` directory into your agent's skills directory to install it.
+
 ## License
 
 Licensed under either of
