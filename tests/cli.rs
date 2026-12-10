@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind as IoErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind as IoErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -510,4 +510,259 @@ fn oversized_request_rejected_daemon_survives() {
     );
     let calendars: Value = serde_json::from_slice(&out.stdout).expect("calendars JSON");
     assert!(calendars.is_array());
+}
+
+#[test]
+fn daemon_log_records_ops_without_personal_data() {
+    let dir = temp_socket_dir();
+    let mut child = Command::new(BIN)
+        .args(["daemon", "serve", "--socket-dir"])
+        .arg(dir.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn calctl daemon serve");
+
+    let mut stderr_pipe = child.stderr.take().expect("stderr pipe");
+    let daemon = Daemon::wait_ready(child, dir);
+    let read_sock = daemon.socket_dir().join("read.sock");
+
+    let ping = raw_request(&read_sock, r#"{"v":1,"id":"1","op":"ping","params":{}}"#)
+        .expect("ping request");
+    assert_eq!(ping["ok"], true);
+
+    let cals = raw_request(
+        &read_sock,
+        r#"{"v":1,"id":"2","op":"calendars","params":{}}"#,
+    )
+    .expect("calendars request");
+    assert_eq!(cals["ok"], true);
+
+    let unknown = raw_request(
+        &read_sock,
+        r#"{"v":1,"id":"x","op":"Dentist with Anna","params":{}}"#,
+    )
+    .expect("unknown op request");
+    assert_eq!(unknown["ok"], false);
+    assert_eq!(unknown["error"]["code"], "invalid_input");
+
+    let malformed = raw_request(&read_sock, "not valid json { Dentist Anna").expect("malformed");
+    assert_eq!(malformed["ok"], false);
+    assert_eq!(malformed["error"]["code"], "invalid_input");
+
+    let mismatch = raw_request(&read_sock, r#"{"v":2,"id":"m","op":"ping","params":{}}"#)
+        .expect("protocol mismatch");
+    assert_eq!(mismatch["ok"], false);
+    assert_eq!(mismatch["error"]["code"], "protocol_mismatch");
+
+    // Oversized request containing personal data.
+    {
+        let stream = UnixStream::connect(&read_sock).expect("connect for oversized request");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set_read_timeout");
+        let mut writer_stream = stream.try_clone().expect("clone stream");
+        let writer = thread::spawn(move || {
+            let pattern = b"Dentist Anna ";
+            let mut payload = Vec::with_capacity(MAX_REQUEST_BYTES + pattern.len() + 1);
+            while payload.len() <= MAX_REQUEST_BYTES {
+                payload.extend_from_slice(pattern);
+            }
+            payload.push(b'\n');
+            let _ = writer_stream.write_all(&payload);
+            let _ = writer_stream.flush();
+        });
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .expect("read oversized error response");
+        assert!(n > 0);
+        let resp: Value = serde_json::from_str(&line).expect("parse oversized error");
+        assert_eq!(resp["error"]["code"], "invalid_input");
+        writer.join().expect("join oversized writer");
+    }
+
+    // One final request ensures prior log lines have been written before termination.
+    let final_ping = raw_request(&read_sock, r#"{"v":1,"id":"end","op":"ping","params":{}}"#)
+        .expect("final ping");
+    assert_eq!(final_ping["ok"], true);
+
+    drop(daemon);
+
+    let mut stderr = String::new();
+    stderr_pipe
+        .read_to_string(&mut stderr)
+        .expect("read daemon stderr");
+
+    for forbidden in ["Home", "Work", "Holidays", "Dentist", "Anna"] {
+        assert!(
+            !stderr.contains(forbidden),
+            "daemon log leaked {forbidden:?}:\n{stderr}"
+        );
+    }
+
+    let lines: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(
+        lines.len() >= 7,
+        "expected at least 7 log lines, got {}:\n{stderr}",
+        lines.len()
+    );
+
+    let expected_keys: BTreeSet<&str> = ["ts", "op", "ms", "outcome"].into_iter().collect();
+    let allowed_ops = ["ping", "calendars", "invalid"];
+    let allowed_outcomes = ["ok", "invalid_input", "protocol_mismatch"];
+
+    let mut seen_ping_ok = false;
+    let mut seen_calendars_ok = false;
+    let mut invalid_input_count = 0usize;
+    let mut seen_protocol_mismatch = false;
+
+    for line in lines {
+        let entry: Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("log line is not valid JSON ({e}): {line:?}"));
+        let obj = entry.as_object().expect("log line must be JSON object");
+        let keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+        assert_eq!(keys, expected_keys, "unexpected log keys: {entry}");
+        assert!(obj["ts"].as_u64().is_some_and(|t| t > 0), "bad ts: {entry}");
+        assert!(obj["ms"].as_u64().is_some(), "bad ms: {entry}");
+
+        let op = obj["op"].as_str().expect("op must be string");
+        let outcome = obj["outcome"].as_str().expect("outcome must be string");
+        assert!(allowed_ops.contains(&op), "unexpected op {op:?}: {entry}");
+        assert!(
+            allowed_outcomes.contains(&outcome),
+            "unexpected outcome {outcome:?}: {entry}"
+        );
+
+        match (op, outcome) {
+            ("ping", "ok") => seen_ping_ok = true,
+            ("calendars", "ok") => seen_calendars_ok = true,
+            ("invalid", "invalid_input") => invalid_input_count += 1,
+            ("invalid", "protocol_mismatch") => seen_protocol_mismatch = true,
+            _ => {}
+        }
+    }
+
+    assert!(seen_ping_ok, "missing ping/ok log line:\n{stderr}");
+    assert!(
+        seen_calendars_ok,
+        "missing calendars/ok log line:\n{stderr}"
+    );
+    assert!(
+        invalid_input_count >= 3,
+        "expected >=3 invalid/invalid_input log lines (unknown op, malformed JSON, oversized), got {invalid_input_count}:\n{stderr}"
+    );
+    assert!(
+        seen_protocol_mismatch,
+        "missing invalid/protocol_mismatch log line:\n{stderr}"
+    );
+}
+
+#[test]
+fn ping_reports_calendar_access() {
+    let daemon = Daemon::start();
+    let out = run_calctl(&["ping"], daemon.socket_dir());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected exit 0, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout: Value = serde_json::from_slice(&out.stdout).expect("ping stdout JSON");
+    assert_eq!(stdout["calendar_access"], "granted");
+}
+
+#[test]
+fn daemon_exits_after_idle_timeout() {
+    let dir = temp_socket_dir();
+    let child = Command::new(BIN)
+        .args(["daemon", "serve", "--socket-dir"])
+        .arg(dir.path())
+        .args(["--idle-timeout", "1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn calctl daemon serve --idle-timeout 1");
+
+    let mut daemon = Daemon::wait_ready(child, dir);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = daemon.child.try_wait().expect("poll daemon exit") {
+            assert_eq!(status.code(), Some(0), "expected clean idle exit 0");
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not exit within 5s after 1s idle timeout"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn daemon_idle_timer_resets_on_activity() {
+    let dir = temp_socket_dir();
+    let child = Command::new(BIN)
+        .args(["daemon", "serve", "--socket-dir"])
+        .arg(dir.path())
+        .args(["--idle-timeout", "2"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn calctl daemon serve --idle-timeout 2");
+
+    let mut daemon = Daemon::wait_ready(child, dir);
+    let read_sock = daemon.socket_dir().join("read.sock");
+
+    // Keep pinging every 0.5s for 3s: daemon must remain alive.
+    for i in 0..6 {
+        thread::sleep(Duration::from_millis(500));
+        assert!(
+            daemon.child.try_wait().expect("poll daemon").is_none(),
+            "daemon exited prematurely during active period (iteration {i})"
+        );
+        let resp = raw_request(
+            &read_sock,
+            r#"{"v":1,"id":"keepalive","op":"ping","params":{}}"#,
+        )
+        .expect("keepalive ping");
+        assert_eq!(resp["ok"], true);
+    }
+
+    // Now stay idle and confirm daemon exits cleanly.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if let Some(status) = daemon.child.try_wait().expect("poll daemon exit") {
+            assert_eq!(status.code(), Some(0), "expected clean idle exit 0");
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not exit within 6s after activity stopped"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn daemon_install_is_macos_only() {
+    let dir = temp_socket_dir();
+    for args in [
+        ["daemon", "install"],
+        ["daemon", "status"],
+        ["daemon", "uninstall"],
+    ] {
+        let out = run_calctl(&args, dir.path());
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        let err = parse_stderr_error(&out);
+        assert_eq!(err["error"]["code"], "usage");
+    }
 }

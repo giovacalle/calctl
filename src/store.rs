@@ -1,5 +1,7 @@
 use serde::Serialize;
 
+use crate::protocol::ErrorBody;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Calendar {
     pub id: String,
@@ -12,7 +14,8 @@ pub struct Calendar {
 }
 
 pub trait CalendarStore: Send + Sync {
-    fn calendars(&self) -> Vec<Calendar>;
+    fn calendars(&self) -> Result<Vec<Calendar>, ErrorBody>;
+    fn calendar_access(&self) -> &'static str;
 }
 
 pub struct InMemoryStore {
@@ -56,7 +59,11 @@ impl InMemoryStore {
 }
 
 impl CalendarStore for InMemoryStore {
-    fn calendars(&self) -> Vec<Calendar> {
-        self.calendars.clone()
+    fn calendars(&self) -> Result<Vec<Calendar>, ErrorBody> {
+        Ok(self.calendars.clone())
+    }
+
+    fn calendar_access(&self) -> &'static str {
+        "granted"
     }
 }

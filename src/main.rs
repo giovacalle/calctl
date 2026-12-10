@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, error::ErrorKind};
 use serde_json::{Value, json};
@@ -44,6 +45,9 @@ enum DaemonCommand {
         /// Directory where read.sock and write.sock are created
         #[arg(long, env = "CALCTL_SOCKET")]
         socket_dir: PathBuf,
+        /// Exit after this many seconds with no active requests
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        idle_timeout: Option<u64>,
     },
 }
 
@@ -90,10 +94,14 @@ fn run(command: Command) -> Result<Option<Value>, ErrorBody> {
         }
         Command::Calendars => client::send_read("calendars", json!({})).map(Some),
         Command::Daemon {
-            command: DaemonCommand::Serve { socket_dir },
+            command:
+                DaemonCommand::Serve {
+                    socket_dir,
+                    idle_timeout,
+                },
         } => {
             let store = Arc::new(InMemoryStore::seeded());
-            daemon::serve(&socket_dir, store)?;
+            daemon::serve(&socket_dir, store, idle_timeout.map(Duration::from_secs))?;
             Ok(None)
         }
     }
