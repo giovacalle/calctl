@@ -66,6 +66,14 @@ fn expected_event_keys() -> BTreeSet<&'static str> {
     .collect()
 }
 
+/// Formats a timestamp as an RRULE UTC date-time (`YYYYMMDDTHHMMSSZ`).
+fn utc_rrule_stamp(ts: jiff::Timestamp) -> String {
+    TimeZone::UTC
+        .to_datetime(ts)
+        .strftime("%Y%m%dT%H%M%SZ")
+        .to_string()
+}
+
 fn add_standup(h: &Harness, cal_id: &str) -> Value {
     h.run_json(&[
         "add",
@@ -564,6 +572,68 @@ fn update_span_future_changes_tail(h: &Harness) {
     assert!(new_tail.iter().all(|e| e["title"] == "New standup"));
 }
 
+fn update_span_future_on_open_ended_weekly_keeps_byday(h: &Harness) {
+    let weekly = h.run_json(&[
+        "add",
+        "--calendar",
+        h.calendar_id(),
+        "--title",
+        "Open weekly",
+        "--start",
+        "2030-01-07T09:00",
+        "--duration",
+        "15m",
+        "--repeat",
+        "FREQ=WEEKLY;BYDAY=MO",
+    ]);
+    let series_id = weekly["series_id"].as_str().expect("series_id");
+    let third_id = format!("{series_id}@{}", h.local_ts(2030, 1, 21, 9, 0, 0));
+
+    let updated = h.run_json(&["update", &third_id, "--span", "future", "--title", "X"]);
+    let new_series_id = updated["series_id"].as_str().expect("new series_id");
+    assert_ne!(new_series_id, series_id);
+    assert_eq!(updated["title"], "X");
+    assert_eq!(updated["recurrence"], "FREQ=WEEKLY;BYDAY=MO");
+
+    let all_events = h.run_json(&[
+        "events",
+        "--from",
+        "2030-01-01",
+        "--to",
+        "2030-03-01",
+        "--calendar",
+        h.calendar_id(),
+    ]);
+    let arr = all_events.as_array().expect("events array");
+    let starts = |id: &str| -> Vec<Value> {
+        arr.iter()
+            .filter(|e| e["series_id"] == id)
+            .map(|e| e["start"].clone())
+            .collect()
+    };
+    assert_eq!(
+        starts(series_id),
+        vec![
+            json!(h.fmt_local(2030, 1, 7, 9, 0, 0)),
+            json!(h.fmt_local(2030, 1, 14, 9, 0, 0)),
+        ],
+        "old series keeps the two occurrences before the split"
+    );
+    let new_starts = starts(new_series_id);
+    assert_eq!(
+        new_starts.len(),
+        6,
+        "Mondays from 21 Jan to 25 Feb: {new_starts:?}"
+    );
+    assert_eq!(new_starts[0], json!(h.fmt_local(2030, 1, 21, 9, 0, 0)));
+    assert_eq!(new_starts[5], json!(h.fmt_local(2030, 2, 25, 9, 0, 0)));
+    assert!(
+        arr.iter()
+            .filter(|e| e["series_id"] == new_series_id)
+            .all(|e| e["title"] == "X" && e["recurrence"] == "FREQ=WEEKLY;BYDAY=MO")
+    );
+}
+
 fn update_span_all_changes_series(h: &Harness) {
     let standup = add_standup(h, h.calendar_id());
     let series_id = standup["series_id"].as_str().expect("series_id");
@@ -892,6 +962,15 @@ fn add_repeat_expands_full_rrule_subset_and_dst(h: &Harness) {
         "--repeat",
         "FREQ=WEEKLY;BYDAY=TU;UNTIL=20300416",
     ]);
+    // A date-only UNTIL on a timed event is stored as the end of that day in the
+    // event's time zone and rendered as a UTC date-time, as RFC 5545 requires.
+    assert_eq!(
+        until_date["recurrence"],
+        format!(
+            "FREQ=WEEKLY;BYDAY=TU;UNTIL={}",
+            utc_rrule_stamp(h.local_ts(2030, 4, 16, 23, 59, 59))
+        )
+    );
     let until_date_occs = list_series(
         until_date["series_id"].as_str().expect("series_id"),
         "2030-04-01",
@@ -1161,6 +1240,7 @@ seam2_test!(delete_returns_id_and_span);
 seam2_test!(update_changes_only_passed_fields);
 seam2_test!(update_span_this_changes_one_occurrence);
 seam2_test!(update_span_future_changes_tail);
+seam2_test!(update_span_future_on_open_ended_weekly_keeps_byday);
 seam2_test!(update_span_all_changes_series);
 seam2_test!(delete_span_this_future_all);
 seam2_test!(ambiguous_bare_series_id_exits_14);

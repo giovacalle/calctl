@@ -332,8 +332,7 @@ fn non_default_wkst_code(first_day: NSInteger) -> Option<&'static str> {
 }
 
 fn has_non_default_wkst(rule: &EKRecurrenceRule) -> bool {
-    let first_day = unsafe { rule.firstDayOfTheWeek() };
-    first_day != 0 && first_day != 2
+    non_default_wkst_code(unsafe { rule.firstDayOfTheWeek() }).is_some()
 }
 
 fn extract_ek_int_list(
@@ -465,27 +464,14 @@ fn ek_rule_to_rrule_string(
 }
 
 /// Converts an `EKRecurrenceRule` to a v1 `RRule` only when every populated
-/// EventKit component fits losslessly in the v1 subset.
+/// EventKit component fits losslessly in the v1 subset: `ek_rule_to_rrule_string`
+/// renders every component, and `RRule::parse` rejects the ones v1 does not
+/// support (`WKST`, ordinal `BYDAY`, `BYYEARDAY`, `BYWEEKNO`, `BYMONTH`, `BYSETPOS`).
 fn ek_rule_to_v1_rrule(
     rule: &EKRecurrenceRule,
     all_day: bool,
     display_tz: &TimeZone,
 ) -> Option<RRule> {
-    if has_non_default_wkst(rule) {
-        return None;
-    }
-    if unsafe { rule.daysOfTheWeek() }
-        .is_some_and(|arr| arr.to_vec().iter().any(|d| unsafe { d.weekNumber() } != 0))
-    {
-        return None;
-    }
-    if unsafe { rule.daysOfTheYear() }.is_some_and(|a| !a.is_empty())
-        || unsafe { rule.weeksOfTheYear() }.is_some_and(|a| !a.is_empty())
-        || unsafe { rule.monthsOfTheYear() }.is_some_and(|a| !a.is_empty())
-        || unsafe { rule.setPositions() }.is_some_and(|a| !a.is_empty())
-    {
-        return None;
-    }
     let raw = ek_rule_to_rrule_string(rule, all_day, display_tz)?;
     RRule::parse(&raw).ok()
 }
