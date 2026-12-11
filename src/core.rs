@@ -9,7 +9,7 @@ use crate::protocol::{ErrorBody, PROTOCOL_VERSION, Response};
 use crate::rrule::RRule;
 use crate::store::{
     Attendee, Availability, Calendar, CalendarStore, EventChanges, EventOccurrence, NewEvent,
-    NewEventTiming, Organizer, StoreError, WriteSpan,
+    NewEventTiming, Organizer, StoreError, WriteSpan, pick_test_calendar_source,
 };
 
 pub(crate) const TEST_CALENDAR_PREFIX: &str = "calctl-test-";
@@ -909,6 +909,40 @@ fn handle_delete(
     }
 }
 
+/// Hidden write-socket op that resolves the source a seam-2 test calendar would go to,
+/// without creating anything (the optional `source` param works as in `test_calendar_create`).
+/// Seam-2 tests call it first, so a daemon that predates the source guard fails with
+/// `unknown op` before any calendar exists.
+fn handle_test_calendar_source(
+    req_id: String,
+    params: &Map<String, Value>,
+    store: &dyn CalendarStore,
+) -> Response {
+    let source = match test_calendar_source_param(params) {
+        Ok(source) => source,
+        Err(msg) => return Response::err(req_id, "invalid_input", msg),
+    };
+    let result = store.calendar_sources().and_then(|mut sources| {
+        let idx = pick_test_calendar_source(&sources, source)?;
+        Ok(sources.swap_remove(idx))
+    });
+    match result {
+        Ok(picked) => Response::ok(
+            req_id,
+            serde_json::to_value(picked).expect("SourceInfo serialization cannot fail"),
+        ),
+        Err(err) => store_error_response(req_id, err),
+    }
+}
+
+fn test_calendar_source_param(params: &Map<String, Value>) -> Result<Option<&str>, &'static str> {
+    match params.get("source") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err("`source` must be a string"),
+    }
+}
+
 /// Hidden write-socket op for creating a temporary `calctl-test-*` calendar in seam-2 tests.
 /// The calendar goes to a local source unless the optional `source` param names one.
 fn handle_test_calendar_create(
@@ -934,12 +968,9 @@ fn handle_test_calendar_create(
         );
     }
 
-    let source = match params.get("source") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.as_str()),
-        Some(_) => {
-            return Response::err(req_id, "invalid_input", "`source` must be a string");
-        }
+    let source = match test_calendar_source_param(params) {
+        Ok(source) => source,
+        Err(msg) => return Response::err(req_id, "invalid_input", msg),
     };
 
     match store.create_calendar(title, source) {
@@ -1074,6 +1105,7 @@ pub fn handle(
         "add" => "add",
         "update" => "update",
         "delete" => "delete",
+        "test_calendar_source" => "test_calendar_source",
         "test_calendar_create" => "test_calendar_create",
         "test_calendar_delete" => "test_calendar_delete",
         _ => "invalid",
@@ -1081,7 +1113,12 @@ pub fn handle(
 
     if matches!(
         op,
-        "add" | "update" | "delete" | "test_calendar_create" | "test_calendar_delete"
+        "add"
+            | "update"
+            | "delete"
+            | "test_calendar_source"
+            | "test_calendar_create"
+            | "test_calendar_delete"
     ) {
         if socket == SocketKind::Read {
             return (
@@ -1124,6 +1161,7 @@ pub fn handle(
         "add" => handle_add(id, params, store),
         "update" => handle_update(id, params, store),
         "delete" => handle_delete(id, params, store),
+        "test_calendar_source" => handle_test_calendar_source(id, params, store),
         "test_calendar_create" => handle_test_calendar_create(id, params, store),
         "test_calendar_delete" => handle_test_calendar_delete(id, params, store),
         other => Response::err(id, "invalid_input", format!("unknown op: {other}")),
@@ -1136,7 +1174,7 @@ pub fn handle(
 mod tests {
     use super::*;
     use crate::protocol::exit_code;
-    use crate::store::InMemoryStore;
+    use crate::store::{InMemoryStore, SourceInfo};
 
     /// Test double whose event operations all fail with `StoreError::Calendar`, to pin
     /// the `calendar_error` mapping that the real stores cannot produce on demand. It
@@ -1207,6 +1245,12 @@ mod tests {
             _display_tz: &TimeZone,
         ) -> Result<(), StoreError> {
             Err(StoreError::Calendar("simulated delete failure".into()))
+        }
+
+        fn calendar_sources(&self) -> Result<Vec<SourceInfo>, StoreError> {
+            Err(StoreError::Calendar(
+                "simulated calendar_sources failure".into(),
+            ))
         }
 
         fn create_calendar(
@@ -1312,6 +1356,10 @@ mod tests {
             } else {
                 Err(StoreError::NotFound(series_id.to_string()))
             }
+        }
+
+        fn calendar_sources(&self) -> Result<Vec<SourceInfo>, StoreError> {
+            unreachable!()
         }
 
         fn create_calendar(
@@ -1451,6 +1499,43 @@ mod tests {
             handle_test_calendar_delete("7".to_string(), del_params.as_object().unwrap(), &store);
         assert!(deleted.ok, "delete failed: {deleted:?}");
         assert!(!store.calendars().unwrap().iter().any(|c| c.id == cal_id));
+    }
+
+    #[test]
+    fn test_calendar_source_resolves_without_creating_a_calendar() {
+        let store = InMemoryStore::seeded();
+        let before = store.calendars().unwrap().len();
+        let resolve = |id: &str, params: &str| {
+            let req =
+                format!(r#"{{"v":1,"id":"{id}","op":"test_calendar_source","params":{params}}}"#);
+            handle(req.as_bytes(), &store, SocketKind::Write)
+        };
+
+        let (op, local) = resolve("1", "{}");
+        assert_eq!(op, "test_calendar_source");
+        assert!(local.ok, "resolve failed: {local:?}");
+        assert_eq!(
+            local.result.unwrap(),
+            json!({ "title": "Local", "source_type": "local" })
+        );
+
+        let (_, named) = resolve("2", r#"{"source":"iCloud"}"#);
+        assert!(named.ok, "resolve failed: {named:?}");
+        assert_eq!(named.result.unwrap()["source_type"], "caldav");
+
+        for params in [r#"{"source":"Nope"}"#, r#"{"source":7}"#] {
+            let (_, resp) = resolve("3", params);
+            assert!(!resp.ok, "expected rejection for {params}");
+            assert_eq!(resp.error.expect("error").code, "invalid_input");
+        }
+
+        let (_, on_read) = handle(
+            br#"{"v":1,"id":"4","op":"test_calendar_source","params":{}}"#,
+            &store,
+            SocketKind::Read,
+        );
+        assert!(!on_read.ok);
+        assert_eq!(store.calendars().unwrap().len(), before);
     }
 
     #[test]

@@ -35,7 +35,47 @@ fn unique_test_calendar_title() -> String {
     format!("calctl-test-{pid:x}{nanos:x}{seq:x}")
 }
 
+const SOURCE_OPT_IN_HINT: &str = "Test calendars go to a local (\"On My Mac\") source unless \
+     CALCTL_TEST_SOURCE names one. macOS hides the local source while iCloud calendars are on. \
+     To opt in to a synced source, set CALCTL_TEST_SOURCE=<source title>, knowing every test \
+     calendar then syncs to all devices on that account.";
+
+/// Asks the daemon which source a test calendar would go to, without creating one. A daemon
+/// that predates this check would put test calendars in its default (possibly synced) source,
+/// so it is refused before anything is created.
+fn check_test_calendar_source(socket_dir: &Path, source: Option<&str>) {
+    let write_sock = socket_dir.join("write.sock");
+    let req = json!({
+        "v": 1,
+        "id": "seam2-test-source",
+        "op": "test_calendar_source",
+        "params": { "source": source },
+    });
+    let resp = raw_request_with_timeout(&write_sock, &req.to_string(), SEAM2_TIMEOUT)
+        .unwrap_or_else(|e| {
+            panic!(
+                "test_calendar_source failed on {}: {e}",
+                write_sock.display()
+            )
+        });
+    if resp["ok"] == true {
+        return;
+    }
+    let message = resp["error"]["message"].as_str().unwrap_or("");
+    if message.starts_with("unknown op") {
+        panic!(
+            "the daemon on {} predates the test calendar source guard and would create test \
+             calendars in its default (possibly synced) source; reinstall it from this checkout \
+             (`cargo build --locked && ./target/debug/calctl daemon install`) before running \
+             the EventKit tests ({resp})",
+            write_sock.display()
+        );
+    }
+    panic!("test_calendar_source failed: {resp}\n{SOURCE_OPT_IN_HINT}");
+}
+
 fn create_test_calendar(socket_dir: &Path, source: Option<&str>) -> (String, String) {
+    check_test_calendar_source(socket_dir, source);
     let title = unique_test_calendar_title();
     let write_sock = socket_dir.join("write.sock");
     let req = json!({
@@ -53,11 +93,7 @@ fn create_test_calendar(socket_dir: &Path, source: Option<&str>) -> (String, Str
         });
     assert_eq!(
         resp["ok"], true,
-        "test_calendar_create failed: {resp}\n\
-         Test calendars go to a local (\"On My Mac\") source unless {TEST_SOURCE_ENV} names one. \
-         macOS hides the local source while iCloud calendars are on. To opt in to a synced \
-         source, set {TEST_SOURCE_ENV}=<source title>, knowing every test calendar then syncs \
-         to all devices on that account."
+        "test_calendar_create failed: {resp}\n{SOURCE_OPT_IN_HINT}"
     );
     let id = resp["result"]["id"]
         .as_str()

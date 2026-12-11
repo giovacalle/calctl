@@ -11,7 +11,7 @@ use objc2_core_graphics::{CGColor, CGColorRenderingIntent, CGColorSpace, kCGColo
 use objc2_event_kit::{
     EKAlarm, EKAuthorizationStatus, EKCalendar, EKEntityType, EKEvent, EKEventAvailability,
     EKEventStore, EKParticipant, EKParticipantStatus, EKRecurrenceDayOfWeek, EKRecurrenceEnd,
-    EKRecurrenceFrequency, EKRecurrenceRule, EKSourceType, EKSpan, EKWeekday,
+    EKRecurrenceFrequency, EKRecurrenceRule, EKSource, EKSourceType, EKSpan, EKWeekday,
 };
 use objc2_foundation::{
     NSArray, NSDate, NSError, NSInteger, NSNumber, NSString, NSTimeZone, NSURL,
@@ -65,6 +65,16 @@ pub fn request_access_if_not_determined() -> Option<Retained<EKEventStore>> {
         store.requestFullAccessToEventsWithCompletion(RcBlock::as_ptr(&block));
     }
     Some(store)
+}
+
+fn source_infos(sources: &[Retained<EKSource>]) -> Vec<SourceInfo> {
+    sources
+        .iter()
+        .map(|s| SourceInfo {
+            title: unsafe { s.title() }.to_string(),
+            source_type: map_source_type(unsafe { s.sourceType() }).to_string(),
+        })
+        .collect()
 }
 
 fn map_source_type(source_type: EKSourceType) -> &'static str {
@@ -2199,6 +2209,14 @@ impl CalendarStore for EventKitStore {
         })
     }
 
+    fn calendar_sources(&self) -> Result<Vec<SourceInfo>, StoreError> {
+        Self::check_permission()?;
+        autoreleasepool(|_| {
+            let store = unsafe { EKEventStore::new() };
+            Ok(source_infos(&unsafe { store.sources() }.to_vec()))
+        })
+    }
+
     fn create_calendar(&self, title: &str, source: Option<&str>) -> Result<Calendar, StoreError> {
         Self::check_permission()?;
         let Some(suffix) = title.strip_prefix(TEST_CALENDAR_PREFIX) else {
@@ -2217,13 +2235,7 @@ impl CalendarStore for EventKitStore {
             // Never default to the source of `defaultCalendarForNewEvents()`: on an iCloud
             // account that would sync every temporary calendar to the user's other devices.
             let mut ek_sources = unsafe { store.sources() }.to_vec();
-            let infos: Vec<SourceInfo> = ek_sources
-                .iter()
-                .map(|s| SourceInfo {
-                    title: unsafe { s.title() }.to_string(),
-                    source_type: map_source_type(unsafe { s.sourceType() }).to_string(),
-                })
-                .collect();
+            let infos = source_infos(&ek_sources);
             let source = ek_sources.swap_remove(pick_test_calendar_source(&infos, source)?);
 
             let cal = unsafe {

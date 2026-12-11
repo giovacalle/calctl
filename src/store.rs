@@ -82,7 +82,7 @@ pub enum WriteSpan {
 }
 
 /// A calendar source (account) as the store sees it, used to place temporary test calendars.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SourceInfo {
     pub title: String,
     pub source_type: String,
@@ -226,6 +226,9 @@ pub trait CalendarStore: Send + Sync {
         span: WriteSpan,
         display_tz: &TimeZone,
     ) -> Result<(), StoreError>;
+
+    /// Lists the calendar sources (accounts), used to place seam-2 test calendars.
+    fn calendar_sources(&self) -> Result<Vec<SourceInfo>, StoreError>;
 
     /// Creates a temporary test calendar (used by seam-2 integration tests) in the source
     /// chosen by [`pick_test_calendar_source`].
@@ -888,6 +891,23 @@ struct StoreState {
 struct CalendarState {
     calendars: Vec<Calendar>,
     next_id: u64,
+}
+
+/// Simulated sources: a "Local" source plus the sources of the existing calendars.
+fn simulated_sources(state: &CalendarState) -> Vec<SourceInfo> {
+    let mut sources = vec![SourceInfo {
+        title: "Local".to_string(),
+        source_type: "local".to_string(),
+    }];
+    for cal in &state.calendars {
+        if !sources.iter().any(|s| s.title == cal.source) {
+            sources.push(SourceInfo {
+                title: cal.source.clone(),
+                source_type: cal.source_type.clone(),
+            });
+        }
+    }
+    sources
 }
 
 pub struct InMemoryStore {
@@ -1988,21 +2008,13 @@ impl CalendarStore for InMemoryStore {
         }
     }
 
+    fn calendar_sources(&self) -> Result<Vec<SourceInfo>, StoreError> {
+        Ok(simulated_sources(&*self.lock_calendars()?))
+    }
+
     fn create_calendar(&self, title: &str, source: Option<&str>) -> Result<Calendar, StoreError> {
         let mut guard = self.lock_calendars()?;
-        // Simulated sources: a "Local" source plus the sources of the existing calendars.
-        let mut sources = vec![SourceInfo {
-            title: "Local".to_string(),
-            source_type: "local".to_string(),
-        }];
-        for cal in &guard.calendars {
-            if !sources.iter().any(|s| s.title == cal.source) {
-                sources.push(SourceInfo {
-                    title: cal.source.clone(),
-                    source_type: cal.source_type.clone(),
-                });
-            }
-        }
+        let mut sources = simulated_sources(&guard);
         let picked = sources.swap_remove(pick_test_calendar_source(&sources, source)?);
 
         let id = format!("mem-cal-{}", guard.next_id);

@@ -71,6 +71,8 @@ cargo test --locked --test seam2_reads -- --ignored --test-threads=1
 cargo test --locked --test seam2_writes -- --ignored --test-threads=1
 ```
 
+The tests talk to the installed daemon, not to the code you just built, so reinstall it from the checkout first (`cargo build --locked && ./target/debug/calctl daemon install`). A daemon too old to choose the source safely makes the tests fail before they create anything.
+
 Each test creates a temporary `calctl-test-*` calendar and deletes it afterwards. The daemon creates these calendars only in a local ("On My Mac") source, never in a synced account by default: another device on an iCloud account can miss the deletion and keep the empty calendar.
 
 macOS hides the local source while iCloud calendars are turned on. Then the tests fail with a message listing the available sources, and you choose one explicitly by its title:
