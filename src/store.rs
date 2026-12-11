@@ -81,6 +81,66 @@ pub enum WriteSpan {
     All,
 }
 
+/// A calendar source (account) as the store sees it, used to place temporary test calendars.
+#[derive(Debug, Clone)]
+pub struct SourceInfo {
+    pub title: String,
+    pub source_type: String,
+}
+
+/// Source types that can hold a new calendar.
+const CALENDAR_HOLDING_SOURCE_TYPES: [&str; 4] = ["local", "caldav", "exchange", "mobileme"];
+
+/// Picks the source for a temporary `calctl-test-*` calendar and returns its index.
+///
+/// Without `requested`, only a `local` ("On My Mac") source qualifies: a synced source
+/// (iCloud/CalDAV, Exchange) would push the calendar to every device on the account, and
+/// other devices can miss its deletion. A synced source is used only when named explicitly.
+pub fn pick_test_calendar_source(
+    sources: &[SourceInfo],
+    requested: Option<&str>,
+) -> Result<usize, StoreError> {
+    let available = || {
+        let list: Vec<String> = sources
+            .iter()
+            .map(|s| format!("{} ({})", s.title, s.source_type))
+            .collect();
+        if list.is_empty() {
+            "none".to_string()
+        } else {
+            list.join(", ")
+        }
+    };
+    let can_hold = |s: &SourceInfo| CALENDAR_HOLDING_SOURCE_TYPES.contains(&s.source_type.as_str());
+
+    match requested {
+        None => sources
+            .iter()
+            .position(|s| s.source_type == "local")
+            .ok_or_else(|| {
+                StoreError::InvalidInput(format!(
+                    "no local calendar source available for test calendars; pass `source` \
+                     to name one explicitly (available: {})",
+                    available()
+                ))
+            }),
+        Some(name) => {
+            if let Some(idx) = sources.iter().position(|s| s.title == name && can_hold(s)) {
+                return Ok(idx);
+            }
+            let reason = if sources.iter().any(|s| s.title == name) {
+                "cannot hold new calendars"
+            } else {
+                "not found"
+            };
+            Err(StoreError::InvalidInput(format!(
+                "test calendar source `{name}` {reason} (available: {})",
+                available()
+            )))
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum StoreError {
     NotFound(String),
@@ -167,8 +227,9 @@ pub trait CalendarStore: Send + Sync {
         display_tz: &TimeZone,
     ) -> Result<(), StoreError>;
 
-    /// Creates a temporary test calendar (used by seam-2 integration tests).
-    fn create_calendar(&self, title: &str) -> Result<Calendar, StoreError>;
+    /// Creates a temporary test calendar (used by seam-2 integration tests) in the source
+    /// chosen by [`pick_test_calendar_source`].
+    fn create_calendar(&self, title: &str, source: Option<&str>) -> Result<Calendar, StoreError>;
 
     /// Deletes a temporary test calendar by id (used by seam-2 integration tests).
     fn delete_calendar(&self, id: &str) -> Result<(), StoreError>;
@@ -1927,15 +1988,30 @@ impl CalendarStore for InMemoryStore {
         }
     }
 
-    fn create_calendar(&self, title: &str) -> Result<Calendar, StoreError> {
+    fn create_calendar(&self, title: &str, source: Option<&str>) -> Result<Calendar, StoreError> {
         let mut guard = self.lock_calendars()?;
+        // Simulated sources: a "Local" source plus the sources of the existing calendars.
+        let mut sources = vec![SourceInfo {
+            title: "Local".to_string(),
+            source_type: "local".to_string(),
+        }];
+        for cal in &guard.calendars {
+            if !sources.iter().any(|s| s.title == cal.source) {
+                sources.push(SourceInfo {
+                    title: cal.source.clone(),
+                    source_type: cal.source_type.clone(),
+                });
+            }
+        }
+        let picked = sources.swap_remove(pick_test_calendar_source(&sources, source)?);
+
         let id = format!("mem-cal-{}", guard.next_id);
         guard.next_id += 1;
         let cal = Calendar {
             id,
             title: title.to_string(),
-            source: "Local".to_string(),
-            source_type: "local".to_string(),
+            source: picked.title,
+            source_type: picked.source_type,
             color: "#007AFF".to_string(),
             writable: true,
             default: false,
@@ -1957,5 +2033,84 @@ impl CalendarStore for InMemoryStore {
             ev.overrides.retain(|_, ov| ov.calendar_id != id);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn src(title: &str, source_type: &str) -> SourceInfo {
+        SourceInfo {
+            title: title.to_string(),
+            source_type: source_type.to_string(),
+        }
+    }
+
+    fn err_message(err: StoreError) -> String {
+        match err {
+            StoreError::InvalidInput(msg) => msg,
+            other => panic!("expected StoreError::InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_calendar_source_defaults_to_local() {
+        let sources = [
+            src("iCloud", "caldav"),
+            src("On My Mac", "local"),
+            src("Other", "birthdays"),
+        ];
+        assert_eq!(pick_test_calendar_source(&sources, None).unwrap(), 1);
+    }
+
+    #[test]
+    fn test_calendar_source_never_falls_back_to_a_synced_source() {
+        let sources = [
+            src("iCloud", "caldav"),
+            src("Work", "exchange"),
+            src("Subscribed Calendars", "subscribed"),
+        ];
+        let msg = err_message(pick_test_calendar_source(&sources, None).unwrap_err());
+        assert!(msg.contains("no local calendar source"), "{msg}");
+        assert!(msg.contains("`source`"), "missing opt-in hint: {msg}");
+        assert!(
+            msg.contains("iCloud (caldav)"),
+            "missing source list: {msg}"
+        );
+        assert!(
+            msg.contains("Work (exchange)"),
+            "missing source list: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_calendar_source_honours_an_explicitly_named_source() {
+        let sources = [src("On My Mac", "local"), src("iCloud", "caldav")];
+        assert_eq!(
+            pick_test_calendar_source(&sources, Some("iCloud")).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_calendar_source_rejects_unknown_or_read_only_named_sources() {
+        let sources = [
+            src("iCloud", "caldav"),
+            src("Subscribed Calendars", "subscribed"),
+            src("Other", "birthdays"),
+        ];
+        let msg = err_message(pick_test_calendar_source(&sources, Some("Nope")).unwrap_err());
+        assert!(msg.contains("`Nope`"), "{msg}");
+        assert!(
+            msg.contains("iCloud (caldav)"),
+            "missing source list: {msg}"
+        );
+
+        for read_only in ["Subscribed Calendars", "Other"] {
+            let msg =
+                err_message(pick_test_calendar_source(&sources, Some(read_only)).unwrap_err());
+            assert!(msg.contains(read_only), "{msg}");
+        }
     }
 }

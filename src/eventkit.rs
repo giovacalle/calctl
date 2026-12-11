@@ -23,7 +23,8 @@ use crate::protocol::ErrorBody;
 use crate::rrule::{Freq, RRule, Until};
 use crate::store::{
     Attendee, Availability, Calendar, CalendarStore, EventChanges, EventOccurrence, NewEvent,
-    NewEventTiming, Organizer, StoreError, WriteSpan, last_day_until,
+    NewEventTiming, Organizer, SourceInfo, StoreError, WriteSpan, last_day_until,
+    pick_test_calendar_source,
 };
 
 const PERMISSION_DENIED_MSG: &str = "Calendar full access is not granted. Run `calctl daemon install` and click Allow on the Mac's screen, or enable calctl in System Settings > Privacy & Security > Calendars.";
@@ -2198,7 +2199,7 @@ impl CalendarStore for EventKitStore {
         })
     }
 
-    fn create_calendar(&self, title: &str) -> Result<Calendar, StoreError> {
+    fn create_calendar(&self, title: &str, source: Option<&str>) -> Result<Calendar, StoreError> {
         Self::check_permission()?;
         let Some(suffix) = title.strip_prefix(TEST_CALENDAR_PREFIX) else {
             return Err(StoreError::InvalidInput(format!(
@@ -2213,21 +2214,17 @@ impl CalendarStore for EventKitStore {
 
         autoreleasepool(|_| {
             let store = unsafe { EKEventStore::new() };
-            let source = unsafe { store.defaultCalendarForNewEvents() }
-                .and_then(|c| unsafe { c.source() })
-                .or_else(|| {
-                    unsafe { store.sources() }.to_vec().into_iter().find(|s| {
-                        matches!(
-                            unsafe { s.sourceType() },
-                            EKSourceType::CalDAV | EKSourceType::Local | EKSourceType::MobileMe
-                        )
-                    })
+            // Never default to the source of `defaultCalendarForNewEvents()`: on an iCloud
+            // account that would sync every temporary calendar to the user's other devices.
+            let mut ek_sources = unsafe { store.sources() }.to_vec();
+            let infos: Vec<SourceInfo> = ek_sources
+                .iter()
+                .map(|s| SourceInfo {
+                    title: unsafe { s.title() }.to_string(),
+                    source_type: map_source_type(unsafe { s.sourceType() }).to_string(),
                 })
-                .ok_or_else(|| {
-                    StoreError::Calendar(
-                        "no writable calendar source available for test calendar".to_string(),
-                    )
-                })?;
+                .collect();
+            let source = ek_sources.swap_remove(pick_test_calendar_source(&infos, source)?);
 
             let cal = unsafe {
                 EKCalendar::calendarForEntityType_eventStore(EKEntityType::Event, &store)

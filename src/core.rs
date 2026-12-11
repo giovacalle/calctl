@@ -910,6 +910,7 @@ fn handle_delete(
 }
 
 /// Hidden write-socket op for creating a temporary `calctl-test-*` calendar in seam-2 tests.
+/// The calendar goes to a local source unless the optional `source` param names one.
 fn handle_test_calendar_create(
     req_id: String,
     params: &Map<String, Value>,
@@ -933,7 +934,15 @@ fn handle_test_calendar_create(
         );
     }
 
-    match store.create_calendar(title) {
+    let source = match params.get("source") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Response::err(req_id, "invalid_input", "`source` must be a string");
+        }
+    };
+
+    match store.create_calendar(title, source) {
         Ok(cal) => Response::ok(
             req_id,
             serde_json::to_value(cal).expect("Calendar serialization cannot fail"),
@@ -1200,7 +1209,11 @@ mod tests {
             Err(StoreError::Calendar("simulated delete failure".into()))
         }
 
-        fn create_calendar(&self, _title: &str) -> Result<Calendar, StoreError> {
+        fn create_calendar(
+            &self,
+            _title: &str,
+            _source: Option<&str>,
+        ) -> Result<Calendar, StoreError> {
             Err(StoreError::Calendar(
                 "simulated create_calendar failure".into(),
             ))
@@ -1301,7 +1314,11 @@ mod tests {
             }
         }
 
-        fn create_calendar(&self, _title: &str) -> Result<Calendar, StoreError> {
+        fn create_calendar(
+            &self,
+            _title: &str,
+            _source: Option<&str>,
+        ) -> Result<Calendar, StoreError> {
             unreachable!()
         }
 
@@ -1434,6 +1451,44 @@ mod tests {
             handle_test_calendar_delete("7".to_string(), del_params.as_object().unwrap(), &store);
         assert!(deleted.ok, "delete failed: {deleted:?}");
         assert!(!store.calendars().unwrap().iter().any(|c| c.id == cal_id));
+    }
+
+    #[test]
+    fn test_calendar_create_uses_local_source_unless_one_is_named() {
+        let store = InMemoryStore::seeded();
+        let create = |id: &str, params: Value| {
+            handle_test_calendar_create(id.to_string(), params.as_object().unwrap(), &store)
+        };
+
+        let local = create("1", json!({ "title": "calctl-test-local" }));
+        assert!(local.ok, "create failed: {local:?}");
+        assert_eq!(local.result.unwrap()["source_type"], "local");
+
+        let named = create(
+            "2",
+            json!({ "title": "calctl-test-named", "source": "iCloud" }),
+        );
+        assert!(named.ok, "create failed: {named:?}");
+        let named = named.result.unwrap();
+        assert_eq!(named["source"], "iCloud");
+        assert_eq!(named["source_type"], "caldav");
+
+        for (id, source) in [
+            ("3", json!("Subscribed Calendars")),
+            ("4", json!("Nope")),
+            ("5", json!(7)),
+        ] {
+            let resp = create(id, json!({ "title": "calctl-test-bad", "source": source }));
+            assert!(!resp.ok, "expected rejection for source {source}");
+            assert_eq!(resp.error.expect("error").code, "invalid_input");
+        }
+        assert!(
+            !store
+                .calendars()
+                .unwrap()
+                .iter()
+                .any(|c| c.title == "calctl-test-bad")
+        );
     }
 
     #[test]

@@ -8,7 +8,11 @@
 //! ```
 //!
 //! Every EventKit test creates its own temporary `calctl-test-*` calendar and deletes it on drop,
-//! including when an assertion panics.
+//! including when an assertion panics. The daemon puts it in a local ("On My Mac") source and
+//! never falls back to a synced one: other devices on an iCloud account can miss the deletion
+//! and keep the empty calendar. macOS hides the local source while iCloud calendars are on; then
+//! the tests fail until `CALCTL_TEST_SOURCE=<source title>` (e.g. `iCloud`) names a source,
+//! which opts in to syncing every test calendar. See the README, "EventKit integration tests".
 
 mod common;
 
