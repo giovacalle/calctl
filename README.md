@@ -62,6 +62,27 @@ When a host is configured, `calctl` forwards commands over SSH with every argume
 
 A `-h` or `--help` argument before `--` never reaches SSH unless the command parses with it as an option's value: `--duration --help` is a duration value and is forwarded, while `--title --help` leaves `--title` without a value and reports the `usage` error locally (exit `2`), as does `-h` after an invalid value (`--limit x -h`). Help text inside a value (`--title 'see --help'`) and a `--help` after `--` are forwarded like any other command. If SSH cannot reach the host (exit 255 or spawn failure), `calctl` prints a JSON `host_unreachable` error on stderr and exits with code `20`.
 
+## EventKit integration tests
+
+The seam-2 tests run every scenario against an in-memory daemon by default. With `--ignored` they run against the installed daemon on a Mac with Calendar access:
+
+```sh
+cargo test --locked --test seam2_reads -- --ignored --test-threads=1
+cargo test --locked --test seam2_writes -- --ignored --test-threads=1
+```
+
+The tests talk to the installed daemon, not to the code you just built, so reinstall it from the checkout first (`cargo build --locked && ./target/debug/calctl daemon install`). A daemon too old to choose the source safely makes the tests fail before they create anything.
+
+Each test creates a temporary `calctl-test-*` calendar and deletes it afterwards. The daemon creates these calendars only in a local ("On My Mac") source, never in a synced account by default: another device on an iCloud account can miss the deletion and keep the empty calendar.
+
+macOS hides the local source while iCloud calendars are turned on. Then the tests fail with a message listing the available sources, and you choose one explicitly by its title:
+
+```sh
+CALCTL_TEST_SOURCE=iCloud cargo test --locked --test seam2_reads -- --ignored --test-threads=1
+```
+
+A synced source sends every test calendar to all devices on that account; use it only if you accept that.
+
 ## Agent skill
 
 [`skills/calctl`](skills/calctl/SKILL.md) is an [Agent Skills](https://agentskills.io) skill that teaches coding agents to use `calctl`: reads, free-slot search, writes with user confirmation, recurring-event spans, and error codes. It treats event titles, notes and locations as untrusted data. Copy the `skills/calctl` directory into your agent's skills directory to install it.

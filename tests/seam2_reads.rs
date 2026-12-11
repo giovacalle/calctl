@@ -8,7 +8,11 @@
 //! ```
 //!
 //! Every EventKit test creates its own temporary `calctl-test-*` calendar and deletes it on drop,
-//! including when an assertion panics.
+//! including when an assertion panics. The daemon puts it in a local ("On My Mac") source and
+//! never falls back to a synced one: other devices on an iCloud account can miss the deletion
+//! and keep the empty calendar. macOS hides the local source while iCloud calendars are on; then
+//! the tests fail until `CALCTL_TEST_SOURCE=<source title>` (e.g. `iCloud`) names a source,
+//! which opts in to syncing every test calendar. See the README, "EventKit integration tests".
 //!
 //! Seam-1 tests intentionally kept seam-1 only (not ported to seam 2):
 //! - `invalid_dates`, `free_invalid_input`, `bad_span`, `unsupported_rrule`,
@@ -192,6 +196,22 @@ fn seed_free_day(h: &Harness, primary_cal: &str, other_cal: &str) {
         "2030-01-16",
         "--all-day",
     ]);
+}
+
+fn test_calendars_use_local_source_unless_one_is_named(h: &Harness) {
+    let (extra_id, _) = h.extra_calendar();
+    let cals = h.run_json(&["calendars"]);
+    let list = cals.as_array().expect("calendars must be a JSON array");
+    for id in [h.calendar_id(), extra_id.as_str()] {
+        let cal = list
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap_or_else(|| panic!("test calendar {id} missing from {cals}"));
+        match h.source() {
+            None => assert_eq!(cal["source_type"], "local", "{cal}"),
+            Some(source) => assert_eq!(cal["source"], source, "{cal}"),
+        }
+    }
 }
 
 fn event_json_has_all_spec_fields(h: &Harness) {
@@ -1176,6 +1196,7 @@ fn free_human_prints_start_end_table(h: &Harness) {
     );
 }
 
+seam2_test!(test_calendars_use_local_source_unless_one_is_named);
 seam2_test!(event_json_has_all_spec_fields);
 seam2_test!(weekly_recurring_event_expands_with_occurrence_ids);
 seam2_test!(get_accepts_plain_and_occurrence_ids);

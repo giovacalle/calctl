@@ -17,6 +17,9 @@ use super::{Daemon, raw_request_with_timeout, run_calctl_env};
 const SEAM2_TIMEOUT: Duration = Duration::from_secs(30);
 const IN_MEMORY_TZ: &str = "Europe/Rome";
 const TEST_CALENDAR_PREFIX: &str = "calctl-test-";
+/// Names the calendar source (account title, e.g. `iCloud`) for EventKit test calendars.
+/// Unset, the daemon only uses a local ("On My Mac") source.
+const TEST_SOURCE_ENV: &str = "CALCTL_TEST_SOURCE";
 
 static CAL_COUNTER: AtomicU64 = AtomicU64::new(1);
 #[cfg(target_os = "macos")]
@@ -32,14 +35,54 @@ fn unique_test_calendar_title() -> String {
     format!("calctl-test-{pid:x}{nanos:x}{seq:x}")
 }
 
-fn create_test_calendar(socket_dir: &Path) -> (String, String) {
+const SOURCE_OPT_IN_HINT: &str = "Test calendars go to a local (\"On My Mac\") source unless \
+     CALCTL_TEST_SOURCE names one. macOS hides the local source while iCloud calendars are on. \
+     To opt in to a synced source, set CALCTL_TEST_SOURCE=<source title>, knowing every test \
+     calendar then syncs to all devices on that account.";
+
+/// Asks the daemon which source a test calendar would go to, without creating one. A daemon
+/// that predates this check would put test calendars in its default (possibly synced) source,
+/// so it is refused before anything is created.
+fn check_test_calendar_source(socket_dir: &Path, source: Option<&str>) {
+    let write_sock = socket_dir.join("write.sock");
+    let req = json!({
+        "v": 1,
+        "id": "seam2-test-source",
+        "op": "test_calendar_source",
+        "params": { "source": source },
+    });
+    let resp = raw_request_with_timeout(&write_sock, &req.to_string(), SEAM2_TIMEOUT)
+        .unwrap_or_else(|e| {
+            panic!(
+                "test_calendar_source failed on {}: {e}",
+                write_sock.display()
+            )
+        });
+    if resp["ok"] == true {
+        return;
+    }
+    let message = resp["error"]["message"].as_str().unwrap_or("");
+    if message.starts_with("unknown op") {
+        panic!(
+            "the daemon on {} predates the test calendar source guard and would create test \
+             calendars in its default (possibly synced) source; reinstall it from this checkout \
+             (`cargo build --locked && ./target/debug/calctl daemon install`) before running \
+             the EventKit tests ({resp})",
+            write_sock.display()
+        );
+    }
+    panic!("test_calendar_source failed: {resp}\n{SOURCE_OPT_IN_HINT}");
+}
+
+fn create_test_calendar(socket_dir: &Path, source: Option<&str>) -> (String, String) {
+    check_test_calendar_source(socket_dir, source);
     let title = unique_test_calendar_title();
     let write_sock = socket_dir.join("write.sock");
     let req = json!({
         "v": 1,
         "id": "seam2-create-cal",
         "op": "test_calendar_create",
-        "params": { "title": title },
+        "params": { "title": title, "source": source },
     });
     let resp = raw_request_with_timeout(&write_sock, &req.to_string(), SEAM2_TIMEOUT)
         .unwrap_or_else(|e| {
@@ -48,7 +91,10 @@ fn create_test_calendar(socket_dir: &Path) -> (String, String) {
                 write_sock.display()
             )
         });
-    assert_eq!(resp["ok"], true, "test_calendar_create failed: {resp}");
+    assert_eq!(
+        resp["ok"], true,
+        "test_calendar_create failed: {resp}\n{SOURCE_OPT_IN_HINT}"
+    );
     let id = resp["result"]["id"]
         .as_str()
         .unwrap_or_else(|| panic!("test_calendar_create missing calendar id: {resp}"))
@@ -127,6 +173,7 @@ pub struct Harness {
     tz_env: Option<String>,
     calendar_id: String,
     calendar_title: String,
+    source: Option<String>,
     extra_calendar_ids: Mutex<Vec<String>>,
 }
 
@@ -147,7 +194,7 @@ impl Harness {
     fn new_with_daemon(daemon: Option<Daemon>, socket_dir: PathBuf, tz_name: &str) -> Self {
         let tz = TimeZone::get(tz_name).expect("valid timezone");
         Self::preflight(&socket_dir);
-        let (calendar_id, calendar_title) = create_test_calendar(&socket_dir);
+        let (calendar_id, calendar_title) = create_test_calendar(&socket_dir, None);
         Self {
             _daemon: daemon,
             socket_dir,
@@ -155,18 +202,23 @@ impl Harness {
             tz_env: Some(tz_name.to_string()),
             calendar_id,
             calendar_title,
+            source: None,
             extra_calendar_ids: Mutex::new(Vec::new()),
         }
     }
 
-    /// Connects to the installed, Calendar-granted macOS daemon with a fresh temporary calendar.
+    /// Connects to the installed, Calendar-granted macOS daemon with a fresh temporary calendar
+    /// in a local source, or in the source named by `CALCTL_TEST_SOURCE`.
     #[cfg(target_os = "macos")]
     pub fn eventkit() -> Self {
         let socket_dir = installed_socket_dir();
         Self::preflight(&socket_dir);
         EVENTKIT_SWEEP.call_once(|| sweep_leftover_test_calendars(&socket_dir));
         let tz = TimeZone::system();
-        let (calendar_id, calendar_title) = create_test_calendar(&socket_dir);
+        let source = std::env::var(TEST_SOURCE_ENV)
+            .ok()
+            .filter(|s| !s.is_empty());
+        let (calendar_id, calendar_title) = create_test_calendar(&socket_dir, source.as_deref());
         Self {
             _daemon: None,
             socket_dir,
@@ -174,6 +226,7 @@ impl Harness {
             tz_env: None,
             calendar_id,
             calendar_title,
+            source,
             extra_calendar_ids: Mutex::new(Vec::new()),
         }
     }
@@ -215,13 +268,18 @@ impl Harness {
         &self.calendar_title
     }
 
+    /// The calendar source named through `CALCTL_TEST_SOURCE`, if any.
+    pub fn source(&self) -> Option<&str> {
+        self.source.as_deref()
+    }
+
     pub fn tz(&self) -> &TimeZone {
         &self.tz
     }
 
     /// Creates a second guarded temporary test calendar deleted automatically on `Drop`.
     pub fn extra_calendar(&self) -> (String, String) {
-        let (id, title) = create_test_calendar(&self.socket_dir);
+        let (id, title) = create_test_calendar(&self.socket_dir, self.source.as_deref());
         self.extra_calendar_ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
