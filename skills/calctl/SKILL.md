@@ -82,7 +82,8 @@ calctl delete '<id>' [--span this|future|all]
 ```
 
 - `add` needs `--end` or `--duration`, except for all-day events. For `--all-day`, `--start` and `--end` are dates and `--end` is the **last day, inclusive** (omit it for a one-day event).
-- `update` changes only the fields you pass; `--start` alone keeps the duration. An empty string (`''`) clears `--location`, `--notes` or `--url`. `--alarm` replaces the whole alarm list.
+- `update` changes only the fields you pass; `--start` alone keeps the duration. An empty string (`''`) clears `--location`, `--notes` or `--url`.
+- `--alarm` takes minutes before the start and repeats. The alarms you pass become the event's whole alarm list, replacing the calendar's default alert that Calendar.app adds to all-day events and marks "(default)". Without `--alarm`, `add` keeps that default and `update` keeps the current alarms. For an all-day event, `--alarm 900` is 1 day before at 09:00.
 - `add` and `update` return the resulting event and `delete` returns `{"deleted":"<id>","span":"this"}`. Check the result against what the user approved and report it.
 
 When the target has a non-null `recurrence`, or you pass `--repeat` or `--no-repeat`, read [references/recurrence.md](references/recurrence.md) before building the command: it covers occurrence ids, `--span`, and the RRULE subset.

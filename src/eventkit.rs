@@ -1508,18 +1508,87 @@ fn apply_ek_field_changes(
         }
     }
     if let Some(mins_list) = &changes.alarms {
-        if mins_list.is_empty() {
-            unsafe { ev.setAlarms(None) };
-        } else {
-            let ek_alarms: Vec<Retained<EKAlarm>> = mins_list
-                .iter()
-                .map(|&m| unsafe { EKAlarm::alarmWithRelativeOffset(-(m as f64) * 60.0) })
-                .collect();
-            let arr = NSArray::from_retained_slice(&ek_alarms);
-            unsafe { ev.setAlarms(Some(&arr)) };
-        }
+        set_ek_alarms(ev, mins_list);
     }
     Ok(())
+}
+
+/// Replaces every alarm on `ev`, including the calendar's default alert that EventKit adds
+/// to all-day events. `setAlarms` also marks the default as deleted, so later schedule
+/// changes do not bring it back; `addAlarm` would keep it next to the explicit alarms.
+fn set_ek_alarms(ev: &EKEvent, mins_list: &[i64]) {
+    if mins_list.is_empty() {
+        unsafe { ev.setAlarms(None) };
+    } else {
+        let ek_alarms: Vec<Retained<EKAlarm>> = mins_list
+            .iter()
+            .map(|&m| unsafe { EKAlarm::alarmWithRelativeOffset(-(m as f64) * 60.0) })
+            .collect();
+        let arr = NSArray::from_retained_slice(&ek_alarms);
+        unsafe { ev.setAlarms(Some(&arr)) };
+    }
+}
+
+/// Builds an unsaved EventKit event from `event`, ready for `saveEvent`.
+fn build_new_ek_event(
+    store: &EKEventStore,
+    cal: &EKCalendar,
+    event: &NewEvent,
+    display_tz: &TimeZone,
+) -> Result<Retained<EKEvent>, StoreError> {
+    let ek_ev = unsafe { EKEvent::eventWithEventStore(store) };
+    unsafe {
+        ek_ev.setCalendar(Some(cal));
+        ek_ev.setTitle(Some(&NSString::from_str(&event.title)));
+    }
+
+    let sched = match event.timing {
+        NewEventTiming::Timed { start, end } => EkSchedule::Timed {
+            start,
+            duration: end.duration_since(start),
+            tz: display_tz.clone(),
+            has_explicit_tz: true,
+        },
+        NewEventTiming::AllDay {
+            start_date,
+            day_count,
+        } => EkSchedule::AllDay {
+            start_date,
+            day_count,
+        },
+    };
+    write_ek_schedule(&ek_ev, &sched, display_tz)?;
+
+    if let Some(loc) = &event.location
+        && !loc.is_empty()
+    {
+        unsafe { ek_ev.setLocation(Some(&NSString::from_str(loc))) };
+    }
+    if let Some(notes) = &event.notes
+        && !notes.is_empty()
+    {
+        unsafe { ek_ev.setNotes(Some(&NSString::from_str(notes))) };
+    }
+    if let Some(url_str) = &event.url
+        && !url_str.is_empty()
+    {
+        let ns_url = NSURL::URLWithString(&NSString::from_str(url_str))
+            .ok_or_else(|| StoreError::InvalidInput(format!("invalid URL `{url_str}`")))?;
+        unsafe { ek_ev.setURL(Some(&ns_url)) };
+    }
+
+    // No explicit alarms keeps the calendar's default alert.
+    if !event.alarms.is_empty() {
+        set_ek_alarms(&ek_ev, &event.alarms);
+    }
+
+    if let Some(raw_rrule) = &event.recurrence {
+        let parsed = RRule::parse(raw_rrule).map_err(StoreError::InvalidInput)?;
+        let ek_rule = rrule_to_ek_rule(&parsed, display_tz)?;
+        unsafe { ek_ev.addRecurrenceRule(&ek_rule) };
+    }
+
+    Ok(ek_ev)
 }
 
 fn set_ek_recurrence_rule(ev: &EKEvent, rule: Option<&EKRecurrenceRule>) {
@@ -1747,57 +1816,7 @@ impl CalendarStore for EventKitStore {
             let store = unsafe { EKEventStore::new() };
             let cal = resolve_writable_calendar(&store, &event.calendar_id)?;
 
-            let ek_ev = unsafe { EKEvent::eventWithEventStore(&store) };
-            unsafe {
-                ek_ev.setCalendar(Some(&cal));
-                ek_ev.setTitle(Some(&NSString::from_str(&event.title)));
-            }
-
-            let sched = match event.timing {
-                NewEventTiming::Timed { start, end } => EkSchedule::Timed {
-                    start,
-                    duration: end.duration_since(start),
-                    tz: display_tz.clone(),
-                    has_explicit_tz: true,
-                },
-                NewEventTiming::AllDay {
-                    start_date,
-                    day_count,
-                } => EkSchedule::AllDay {
-                    start_date,
-                    day_count,
-                },
-            };
-            write_ek_schedule(&ek_ev, &sched, display_tz)?;
-
-            if let Some(loc) = &event.location
-                && !loc.is_empty()
-            {
-                unsafe { ek_ev.setLocation(Some(&NSString::from_str(loc))) };
-            }
-            if let Some(notes) = &event.notes
-                && !notes.is_empty()
-            {
-                unsafe { ek_ev.setNotes(Some(&NSString::from_str(notes))) };
-            }
-            if let Some(url_str) = &event.url
-                && !url_str.is_empty()
-            {
-                let ns_url = NSURL::URLWithString(&NSString::from_str(url_str))
-                    .ok_or_else(|| StoreError::InvalidInput(format!("invalid URL `{url_str}`")))?;
-                unsafe { ek_ev.setURL(Some(&ns_url)) };
-            }
-
-            for &mins in &event.alarms {
-                let alarm = unsafe { EKAlarm::alarmWithRelativeOffset(-(mins as f64) * 60.0) };
-                unsafe { ek_ev.addAlarm(&alarm) };
-            }
-
-            if let Some(raw_rrule) = &event.recurrence {
-                let parsed = RRule::parse(raw_rrule).map_err(StoreError::InvalidInput)?;
-                let ek_rule = rrule_to_ek_rule(&parsed, display_tz)?;
-                unsafe { ek_ev.addRecurrenceRule(&ek_rule) };
-            }
+            let ek_ev = build_new_ek_event(&store, &cal, &event, display_tz)?;
 
             unsafe { store.saveEvent_span_commit_error(&ek_ev, EKSpan::ThisEvent, true) }
                 .map_err(|e| ns_error_to_store_error("failed to save event", &e))?;
@@ -2408,6 +2427,56 @@ mod tests {
         let err = resp.error.expect("error body");
         assert_eq!(err.code, "permission_denied");
         assert_eq!(exit_code(&err.code), 11);
+    }
+
+    /// EventKit gives a new all-day event the calendar's default alert as soon as it becomes
+    /// all-day. Explicit alarms must replace that default, not sit next to it. The events are
+    /// built in memory and never saved; the test needs Calendar access and a writable calendar
+    /// with a default all-day alert, and returns early otherwise.
+    #[test]
+    fn explicit_alarms_replace_the_calendar_default_on_new_all_day_events() {
+        if EventKitStore::new().calendar_access() != "granted" {
+            return;
+        }
+        autoreleasepool(|_| {
+            let store = unsafe { EKEventStore::new() };
+            let tz = TimeZone::system();
+            let new_event = |cal: &EKCalendar, alarms: Vec<i64>| {
+                let event = NewEvent {
+                    calendar_id: String::new(),
+                    title: "calctl default alarm probe".to_string(),
+                    timing: NewEventTiming::AllDay {
+                        start_date: jiff::civil::date(2030, 3, 1),
+                        day_count: 1,
+                    },
+                    location: None,
+                    notes: None,
+                    url: None,
+                    recurrence: None,
+                    alarms,
+                };
+                let ev = build_new_ek_event(&store, cal, &event, &tz).expect("build event");
+                let mut offsets: Vec<f64> = unsafe { ev.alarms() }
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|a| unsafe { a.relativeOffset() })
+                    .collect();
+                offsets.sort_by(f64::total_cmp);
+                offsets
+            };
+
+            let calendars = unsafe { store.calendarsForEntityType(EKEntityType::Event) }.to_vec();
+            let Some(cal) = calendars.iter().find(|cal| {
+                (unsafe { cal.allowsContentModifications() }) && !new_event(cal, vec![]).is_empty()
+            }) else {
+                eprintln!("no writable calendar with a default all-day alert; skipping");
+                return;
+            };
+
+            assert_eq!(new_event(cal, vec![900]), vec![-54_000.0]);
+            assert_eq!(new_event(cal, vec![0, 60]), vec![-3_600.0, 0.0]);
+        });
     }
 
     #[test]

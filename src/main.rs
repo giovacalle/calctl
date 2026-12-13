@@ -120,7 +120,7 @@ enum Command {
         /// Event URL
         #[arg(long)]
         url: Option<String>,
-        /// Alarm in minutes before start (repeatable)
+        /// Alarm in minutes before start (repeatable); replaces the calendar's default alert
         #[arg(long = "alarm", allow_hyphen_values = true)]
         alarms: Vec<i64>,
         /// Recurrence rule (RRULE without `RRULE:` prefix)
@@ -158,7 +158,7 @@ enum Command {
         /// Event URL (empty string clears)
         #[arg(long)]
         url: Option<String>,
-        /// Replace alarms in minutes before start (repeatable)
+        /// Replace alarms, default alert included, in minutes before start (repeatable)
         #[arg(long = "alarm", allow_hyphen_values = true)]
         alarms: Option<Vec<i64>>,
         /// Recurrence rule (RRULE without `RRULE:` prefix)
